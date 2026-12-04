@@ -293,6 +293,8 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
       // 服务端的原话是唯一能区分"突发限流"和"额度没生效"的线索，直接显示出来。
       const detail = e instanceof ExtractError && e.detail ? ` (${e.detail})` : '';
       if (e instanceof ExtractError && e.reason === 'auth') setError(t('aiErrAuth') + detail);
+      else if (e instanceof ExtractError && e.reason === 'billing')
+        setError(t('aiErrBilling') + detail);
       else if (e instanceof ExtractError && e.reason === 'rate_limit')
         setError(t('aiErrRate') + detail);
       else if (e instanceof ExtractError && e.reason === 'network')

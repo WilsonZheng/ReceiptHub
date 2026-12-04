@@ -21,7 +21,14 @@ const MAX_FILES = 4;
 // 客户端兜底上限；两家的服务端上限都没文档化，真超了会由 ExtractError.detail 带回原话。
 const MAX_REQUEST_BODY_CHARS = 18_500_000;
 
-export type ExtractReason = 'auth' | 'rate_limit' | 'network' | 'request' | 'parse' | 'empty';
+export type ExtractReason =
+  | 'auth'
+  | 'billing'
+  | 'rate_limit'
+  | 'network'
+  | 'request'
+  | 'parse'
+  | 'empty';
 
 export class ExtractError extends Error {
   override name = 'ExtractError';
@@ -258,6 +265,12 @@ async function throwForStatus(res: Response): Promise<void> {
     .text()
     .catch(() => '');
   const detail = errorDetail(raw);
+  // 账号没有有效订阅/付费计划：Mistral 给 402 `You need a subscription to access this API. (2314)`，
+  // 层级不含该模型时给 403 `...not available in your subscription tier`。key 本身没错、网络也没错，
+  // 以前落进兜底被说成"网络仍然失败"，用户只会去查网络。
+  if (res.status === 402 || /subscription|billing|payment required/i.test(raw)) {
+    throw new ExtractError('billing', res.status, detail);
+  }
   if (res.status === 401 || res.status === 403) throw new ExtractError('auth', res.status, detail);
   if (res.status === 429) throw new ExtractError('rate_limit', res.status, detail);
   if (res.status === 400) {

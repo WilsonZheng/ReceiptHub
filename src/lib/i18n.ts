@@ -149,6 +149,8 @@ const en = {
   aiExtract: 'AI fill',
   aiExtracting: 'Reading receipt…',
   aiErrAuth: 'AI key invalid: check Settings',
+  aiErrBilling:
+    'AI provider says this account has no active plan: reactivate the free plan or add billing in its console, or switch provider in Settings',
   aiErrRate: 'AI provider rate limited: check your account still has API quota in its console',
   aiErrNetwork: 'Network still failed after retries: check connection and try again',
   aiErrRequest: 'This file could not be sent: try a smaller image or PDF',
@@ -455,6 +457,8 @@ const zh: Record<MsgKey, string> = {
   aiExtract: 'AI 识别填表',
   aiExtracting: '正在识别票据…',
   aiErrAuth: 'AI key 无效：请到设置检查',
+  aiErrBilling:
+    'AI 提供商说这个账号没有有效的订阅：请到它的控制台重新激活免费计划或绑定付款方式，或在设置里换一家',
   aiErrRate: 'AI 提供商限流：请到控制台确认账号还有可用的 API 额度',
   aiErrNetwork: '网络仍然失败：已自动重试，请检查网络后再试',
   aiErrRequest: '文件无法发送：请换用更小的图片或 PDF',

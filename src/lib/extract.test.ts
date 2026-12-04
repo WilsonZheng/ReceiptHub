@@ -262,6 +262,39 @@ describe('extractReceipt', () => {
     });
   });
 
+  it('maps a lapsed Mistral subscription (402) to billing, not network, and does not retry', async () => {
+    // 实测线上报错原话：账号没有有效订阅时 Mistral 返回这个，以前落进兜底被说成"网络失败"。
+    const body = JSON.stringify({
+      object: 'error',
+      message: 'You need a subscription to access this API.',
+      type: 'invalid_request_error',
+      param: null,
+      code: '2314',
+    });
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(body, { status: 402 }));
+    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+      reason: 'billing',
+      status: 402,
+      detail: 'You need a subscription to access this API. (2314)',
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('recognizes a subscription message as billing whatever the status code', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({ message: 'This model is not available in your subscription tier' }),
+        { status: 403 },
+      ),
+    );
+    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+      reason: 'billing',
+      status: 403,
+    });
+  });
+
   it('maps 401 to auth and does not retry it', async () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
