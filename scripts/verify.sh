@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "→ prettier --check"
-npx prettier --check src e2e scripts
+npx prettier --check src e2e scripts ai-proxy
 
 echo "→ tsc --noEmit"
 npx tsc --noEmit

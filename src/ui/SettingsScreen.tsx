@@ -5,15 +5,12 @@ import { db } from '../data/db';
 import {
   addCategoryToConfig,
   clearPat,
-  getAiKey,
-  getAiProvider,
   getConfig,
-  setAiKey,
-  setAiProvider,
+  getGeminiKey,
   setCategoryLabel,
   setConfig,
+  setGeminiKey,
   DATA_REPO,
-  type AiProvider,
 } from '../lib/settings';
 import { AddChip } from './components/AddChip';
 import { setLocale, useLocale, useT, type Locale } from '../lib/i18n';
@@ -59,8 +56,7 @@ export function SettingsScreen({
   const { status, pending } = useSyncStatus();
   const [counts, setCounts] = useState({ receipts: 0, photos: 0 });
   const [config, setLocalConfig] = useState(getConfig());
-  const [aiProvider, setAiProviderLocal] = useState<AiProvider>(getAiProvider);
-  const [aiKey, setAiKeyLocal] = useState(() => getAiKey(getAiProvider()) ?? '');
+  const [geminiKey, setGeminiKeyLocal] = useState(() => getGeminiKey() ?? '');
   const [aiSaved, setAiSaved] = useState(false);
   const [showAiKey, setShowAiKey] = useState(false);
   // 自定义分类的双语译名就地编辑：一次编辑一个，editingLabel 存 canonical key
@@ -119,35 +115,6 @@ export function SettingsScreen({
     { value: 'dark', labelKey: 'dark' },
     { value: 'light', labelKey: 'light' },
   ];
-  const AI_PROVIDER_PILLS: { value: AiProvider; label: string }[] = [
-    { value: 'gateway', label: t('aiGatewayName') },
-    { value: 'mistral', label: 'Mistral' },
-    { value: 'gemini', label: 'Gemini' },
-  ];
-  const AI_HINT = {
-    gateway: 'aiHintGateway',
-    mistral: 'aiHintMistral',
-    gemini: 'aiHintGemini',
-  } as const;
-  const AI_PLACEHOLDER = {
-    gateway: 'aiKeyPlaceholderGateway',
-    mistral: 'aiKeyPlaceholderMistral',
-    gemini: 'aiKeyPlaceholderGemini',
-  } as const;
-  // 网关的 app token 由 Wilson 在服务器上发，没有公开控制台可链
-  const AI_CONSOLE: Partial<Record<AiProvider, string>> = {
-    mistral: 'https://console.mistral.ai/api-keys',
-    gemini: 'https://aistudio.google.com/apikey',
-  };
-
-  function chooseAiProvider(provider: AiProvider) {
-    setAiProvider(provider);
-    setAiProviderLocal(provider);
-    setAiKeyLocal(getAiKey(provider) ?? '');
-    setAiSaved(false);
-    setShowAiKey(false);
-  }
-
   async function checkForUpdate() {
     setCheckState('checking');
     setCheckState(await update.check());
@@ -232,38 +199,28 @@ export function SettingsScreen({
 
       <section className="panel panel-pad">
         <h3 className="font-bold">{t('aiTitle')}</h3>
-        <div className="mt-2 flex gap-1.5" role="group" aria-label={t('aiProvider')}>
-          {AI_PROVIDER_PILLS.map((provider) => (
-            <Pill
-              key={provider.value}
-              active={aiProvider === provider.value}
-              label={provider.label}
-              onClick={() => chooseAiProvider(provider.value)}
-            />
-          ))}
-        </div>
+        {/* 网关不用设置：本机解锁用的密码就是 AI 代理认的身份 */}
+        <p className="mt-1 text-sm" style={{ color: 'var(--color-ink-muted)' }}>
+          {t('aiGatewayAuto')}
+        </p>
+        <h4 className="mt-3 text-sm font-semibold">{t('aiBackupTitle')}</h4>
         <p className="mt-1 text-xs" style={{ color: 'var(--color-ink-muted)' }}>
-          {t(AI_HINT[aiProvider])}
-          {AI_CONSOLE[aiProvider] && (
-            <>
-              {' '}
-              <a
-                href={AI_CONSOLE[aiProvider]}
-                target="_blank"
-                rel="noreferrer"
-                className="underline"
-              >
-                {t('aiGetKey')} <ExternalLink className="inline h-3 w-3" aria-hidden="true" />
-              </a>
-            </>
-          )}
+          {t('aiHintGemini')}{' '}
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noreferrer"
+            className="underline"
+          >
+            {t('aiGetKey')} <ExternalLink className="inline h-3 w-3" aria-hidden="true" />
+          </a>
         </p>
         <div className="mt-2 grid grid-cols-[1fr_auto_auto] gap-2">
           <input
             type={showAiKey ? 'text' : 'password'}
-            value={aiKey}
-            onChange={(e) => setAiKeyLocal(e.target.value)}
-            placeholder={t(AI_PLACEHOLDER[aiProvider])}
+            value={geminiKey}
+            onChange={(e) => setGeminiKeyLocal(e.target.value)}
+            placeholder={t('aiKeyPlaceholderGemini')}
             className="field"
           />
           <button
@@ -279,10 +236,9 @@ export function SettingsScreen({
           </button>
           <button
             onClick={() => {
-              setAiProvider(aiProvider);
-              setAiKey(aiProvider, aiKey);
+              setGeminiKey(geminiKey);
               setAiSaved(true);
-              if (aiKey.trim()) showToast(t('keySavedToast'));
+              if (geminiKey.trim()) showToast(t('keySavedToast'));
               setTimeout(() => setAiSaved(false), 1500);
             }}
             className="btn-secondary whitespace-nowrap"
@@ -290,11 +246,11 @@ export function SettingsScreen({
             {aiSaved ? '✓' : t('saveKey')}
           </button>
         </div>
-        {aiKey && (
+        {geminiKey && (
           <button
             onClick={() => {
-              setAiKey(aiProvider, '');
-              setAiKeyLocal('');
+              setGeminiKey('');
+              setGeminiKeyLocal('');
               setShowAiKey(false);
             }}
             className="mt-2 rounded-lg px-3 py-1.5 text-xs"

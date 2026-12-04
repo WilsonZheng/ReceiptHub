@@ -1,0 +1,9 @@
+{
+  "name": "receipthub-ai",
+  "private": true,
+  "description": "ReceiptHub AI proxy: verifies the device's data-repo token, forwards to the AI gateway.",
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  }
+}

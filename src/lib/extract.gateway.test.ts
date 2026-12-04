@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AI_PROXY_MAX_BODY_CHARS,
+  AI_PROXY_URL,
   extractReceipt,
-  GATEWAY_BASE_URL,
+  ExtractError,
   GATEWAY_MODEL,
   GATEWAY_REASONING_EFFORT,
   type ExtractMeta,
@@ -17,9 +19,9 @@ afterEach(() => {
 });
 
 const CATS = { expense: ['Fuel', 'Equipment', 'Other'], income: ['Sales', 'Other'] };
+// What the app sends: the proxy URL and the device's data-repo token.
 const OPTS = {
-  apiKey: 'app-token',
-  provider: 'gateway' as const,
+  gateway: { url: AI_PROXY_URL, token: 'github_pat_device', maxBodyChars: AI_PROXY_MAX_BODY_CHARS },
   categories: CATS,
   locale: 'en' as const,
 };
@@ -77,9 +79,11 @@ describe('extractReceipt via the AI gateway', () => {
     const r = await extractReceipt([photo], OPTS);
 
     const [url, init] = spy.mock.calls[0];
-    expect(url).toBe(`${GATEWAY_BASE_URL}/chat/completions`);
-    expect(String(url)).not.toContain('app-token');
-    expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer app-token');
+    expect(url).toBe(AI_PROXY_URL);
+    expect(String(url)).not.toContain('github_pat_device');
+    expect((init?.headers as Record<string, string>).Authorization).toBe(
+      'Bearer github_pat_device',
+    );
     const body = sentBody(spy);
     expect(body.model).toBe(GATEWAY_MODEL);
     expect(body.reasoning_effort).toBe(GATEWAY_REASONING_EFFORT);
@@ -170,9 +174,9 @@ describe('extractReceipt via the AI gateway', () => {
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it('rejects a body over the app token limit before sending it', async () => {
+  it('rejects a body over the proxy limit before sending it', async () => {
     const big = {
-      blob: new Blob([new Uint8Array(7_500_000)], { type: 'image/jpeg' }),
+      blob: new Blob([new Uint8Array(3_500_000)], { type: 'image/jpeg' }),
       kind: 'jpeg' as const,
     };
     const spy = vi.spyOn(globalThis, 'fetch');
@@ -331,7 +335,8 @@ describe('extractReceipt via the AI gateway', () => {
 
   it('rejects a missing token before calling the gateway', async () => {
     const spy = vi.spyOn(globalThis, 'fetch');
-    await expect(extractReceipt([photo], { ...OPTS, apiKey: ' ' })).rejects.toMatchObject({
+    const noToken = { ...OPTS, gateway: { ...OPTS.gateway, token: ' ' } };
+    await expect(extractReceipt([photo], noToken)).rejects.toMatchObject({
       reason: 'request',
     });
     expect(spy).not.toHaveBeenCalled();
@@ -400,5 +405,83 @@ describe('extractReceipt via the AI gateway', () => {
     const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayReply(FULL));
     await extractReceipt([photo], { ...OPTS, hints: { ownNames: [], clients: [], merchants: [] } });
     expect(sentBody(spy).messages[0].content).not.toContain("user's own records");
+  });
+});
+
+const geminiReply = (obj: unknown) =>
+  new Response(
+    JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(obj) }] } }] }),
+    { status: 200 },
+  );
+const GEMINI_URL = /generativelanguage\.googleapis\.com/;
+
+describe('Gemini as the automatic backup', () => {
+  it('reads the receipt with Gemini when the gateway is down and a key is saved', async () => {
+    vi.useFakeTimers();
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (url) =>
+        GEMINI_URL.test(String(url))
+          ? geminiReply({ merchant: 'Z Energy', total: 57.8, date: '2026-10-05' })
+          : gatewayError(503, 'backend restarting'),
+      );
+    const fallbacks: ExtractError[] = [];
+    const metas: ExtractMeta[] = [];
+    const pending = extractReceipt([photo], {
+      ...OPTS,
+      geminiKey: 'g-key',
+      onFallback: (e) => fallbacks.push(e),
+      onMeta: (m) => metas.push(m),
+    });
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toMatchObject({ merchant: 'Z Energy', totalCents: 5780 });
+    expect(fallbacks.map((e) => e.reason)).toEqual(['unavailable']);
+    expect(metas[0].provider).toBe('gemini');
+    const geminiCall = spy.mock.calls.find(([url]) => GEMINI_URL.test(String(url)))!;
+    expect(new Headers((geminiCall[1] as RequestInit).headers).get('x-goog-api-key')).toBe('g-key');
+  });
+
+  it('falls back when the proxy cannot verify the device too', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) =>
+      GEMINI_URL.test(String(url))
+        ? geminiReply({ merchant: 'Backup Store' })
+        : gatewayError(401, 'This device could not be verified'),
+    );
+    const r = await extractReceipt([photo], { ...OPTS, geminiKey: 'g-key' });
+    expect(r.merchant).toBe('Backup Store');
+  });
+
+  it("shows the gateway's error with Gemini's reason when both fail", async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) =>
+      GEMINI_URL.test(String(url))
+        ? new Response(JSON.stringify({ error: { message: 'API key not valid' } }), {
+            status: 400,
+          })
+        : gatewayError(429, 'usage limit', { 'Retry-After': '9300' }),
+    );
+    await expect(extractReceipt([photo], { ...OPTS, geminiKey: 'bad' })).rejects.toMatchObject({
+      reason: 'rate_limit',
+      status: 429,
+      detail: 'usage limit · Gemini backup: API key not valid',
+    });
+  });
+
+  it('without a Gemini key the gateway error is final and Google is never called', async () => {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(gatewayError(429, 'usage limit', { 'Retry-After': '9300' }));
+    await expect(extractReceipt([photo], OPTS)).rejects.toMatchObject({ reason: 'rate_limit' });
+    expect(spy.mock.calls.some(([url]) => GEMINI_URL.test(String(url)))).toBe(false);
+  });
+
+  it('uses Gemini alone when there is no device token', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(geminiReply({ merchant: 'Solo' }));
+    const r = await extractReceipt([photo], {
+      ...OPTS,
+      gateway: undefined,
+      geminiKey: 'g-key',
+    });
+    expect(r.merchant).toBe('Solo');
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });

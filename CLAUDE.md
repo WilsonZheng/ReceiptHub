@@ -1,6 +1,6 @@
 # CLAUDE.md — ReceiptHub
 
-自用 invoice/receipt 管理 PWA。React 19 + TS strict + Tailwind v4 + Dexie，托管 GitHub Pages，数据存私有仓库，AI 提取默认走 Wilson 自己的 AI 网关（ChatGPT 订阅），Mistral / Gemini 保留作备用。**$0/月，零后端。**
+自用 invoice/receipt 管理 PWA。React 19 + TS strict + Tailwind v4 + Dexie，托管 GitHub Pages，数据存私有仓库，AI 提取走 Wilson 自己的 AI 网关（ChatGPT 订阅），经 Vercel 小代理 `ai-proxy/` 转发，设备不用任何设置；Gemini 是可选的自动备用。**$0/月**，唯一的服务端就是这个代理。
 
 ## 命令
 
@@ -11,7 +11,8 @@ npm run build            # tsc --noEmit && vite build（CI 同款）
 npx vitest run           # 单元测试（node 环境，fake-indexeddb）
 npx playwright test      # e2e（自动起 preview 服务器，需先 build 产出 dist/）
 npx prettier --write src e2e
-npm run eval:ai          # 真实票据验证 AI 识别（打线上网关，不进 CI）：token 放 .env.local 的 RH_GATEWAY_TOKEN，票据读 ../ReceiptHub-data；EVAL_SAMPLE=20 抽样，EVAL_PROVIDER=gemini EVAL_KEY=… 可对比旧提供商
+npm run eval:ai          # 真实票据验证 AI 识别（打线上网关，不进 CI）：RH_PAT（数据仓库 token，走线上代理，和 App 一样）或 RH_GATEWAY_TOKEN（直连网关）放 env 或 .env.local，票据读 ../ReceiptHub-data；EVAL_SAMPLE=20 抽样，EVAL_PROVIDER=gemini EVAL_KEY=… 对比 Gemini
+(cd ai-proxy && pnpm dlx vercel@latest deploy --prod)   # 部署 AI 代理（Vercel 项目 receipthub-ai，不随 git push 部署）
 ```
 
 ## AI 协作基础设施
@@ -33,6 +34,7 @@ npm run eval:ai          # 真实票据验证 AI 识别（打线上网关，不�
 - push `main` → `.github/workflows/deploy.yml` → GitHub Pages：https://wilsonzheng.github.io/ReceiptHub/
 - **部署成功不代表 CI 是绿的**：两个 workflow 互不依赖。2026-11-04 起 `ubuntu-latest` 变成 26.04，Playwright 1.60 在上面装不了浏览器，CI 的 e2e 悄悄停了三周没人发现（部署照常成功）。现在 CI 固定 `ubuntu-24.04`；推送后两个 workflow 都要看：`curl -s https://api.github.com/repos/WilsonZheng/ReceiptHub/actions/runs?per_page=4`（公开仓库匿名可读）。
 - 验证上线：轮询首页 HTML 里 `index-*.js` 的指纹变化（比查 Actions 状态更真实）。
+- **AI 代理 `ai-proxy/` 单独部署**：Wilson 个人 Vercel 账号（wilsonzhengnz）下的项目 `receipthub-ai`，地址 `https://receipthub-ai.vercel.app/api/ai`，只用 CLI 部署（见「命令」），push 不会部署它。环境变量 `RH_GATEWAY_TOKEN`（sensitive，值来自服务器 `~/.config/codex-gateway/apps/receipthub.token`，用 ssh 管道 `vercel env add` 写入，从不打印）；`RH_GATEWAY_URL` 可选（网关搬家时设）。`maxDuration` 140 秒。
 - **GITHUB_TOKEN 无法创建 Pages 站点**（创建需 admin 权限，`pages: write` 只能管部署）。站点已手动启用过一次；新仓库需在 Settings → Pages 选 GitHub Actions 源。
 - 本机 git 走个人 SSH 别名 `git@github.com-personal:`（~/.ssh/config）；`~/.gitconfig` 的 includeIf 使 sandbox 下自动用个人邮箱。**本机 gh CLI 登录的是公司账号，不能用于 WilsonZheng 名下的 API 写操作**——需要 API 时只能让用户操作或用匿名只读。
 
@@ -63,6 +65,7 @@ UI 只读写 IndexedDB（Dexie 4 表：receipts/photos/outbox/kv）
 - 锁屏 UI **禁止出现** GitHub/PAT/token/仓库名字样（防机制泄露），e2e 有断言守护。
 - **解锁前先验证**：`GithubClient.canAccess()` 打一次 `GET /repos/<数据仓库>`，401/404 当场提示「密码不对」不放行；断网、403（限流也是 403）或 5xx 照样放行（本地优先）。同步中途凭证失效时顶部红条带「重新输入密码」，直接回锁屏——本机票据和 outbox 都留着。设置里的「清除凭证并锁定」要就地确认，有没传完的改动会写出条数。
 - 自动安全扫描会对明文 PAT 报 HIGH——这是有意的已记录决策，不要"修复"。
+- **这个 PAT 也是 AI 识别的身份**（2026-12-05 Wilson 要求「一更新 App 就自动用网关，不需要再设置」）：浏览器把它作为 `Authorization: Bearer` 发给 `ai-proxy`，代理打 `GET /repos/WilsonZheng/ReceiptHub-data`，必须是这个私有仓库且 `permissions.push` 为真才放行（同一个 token 10 分钟内只查一次 GitHub，错的缓存 1 分钟），否则 401。网关 app token 只在 Vercel 环境变量里，**绝不能**进仓库、构建产物、localStorage 或任何公开页面（它背后是 Wilson 的 ChatGPT 订阅，泄露会被人刷光额度）。App 不解锁就用不了，所以每台在用的设备都有这个身份，没有"一次性输入"的情况。
 
 ## NZ 业务规则
 
@@ -83,29 +86,28 @@ UI 只读写 IndexedDB（Dexie 4 表：receipts/photos/outbox/kv）
 3. 安全区：`viewport-fit=cover` 与 `env(safe-area-inset-*)` 必须配套；顶部 padding 挂在 `.app-shell` 上。
 4. **原生 `<input type="date">` 的语言跟随 iOS 系统**，页面 lang 管不了——所以自绘了 `DateField`（底部抽屉日历，`lib/calendar.ts` 纯函数网格）。
 5. PWA 更新：`registerType: 'prompt'`（autoUpdate 会在用户填表时突然 reload），逻辑在 `ui/useAppUpdate.ts`：**没有未保存内容**（拍照草稿 `isDraftDirty`、详情编辑中 `lib/busy.ts`）时，冷启动 5 秒内发现新版直接淡出套用、切到后台时套用；否则显示横幅，点一下淡出刷新（有草稿先 confirm）。当前 Tab/空间存 sessionStorage（`rh.ui`），刷新后回到原页面；刷新后顶部提示"已更新 · 版本"（`rh.version` 比对）。版本号 = 构建日期 + 提交短哈希（`vite.config.ts` 的 `define`，CI 用 `GITHUB_SHA`），设置页「关于」可手动检查更新。e2e 里 `serviceWorkers: 'block'`，真实更新流程要另起 preview 手测（先 build A、打开、再 build B、点检查更新）。
-9. **不闪白**：`index.html` 首帧内联脚本按 `rh.theme` 设 `data-theme` 和 `<html>` 底色（`lib/theme.ts` 切换时同步）；冷启动画面 `apple-touch-startup-image` 只有像素尺寸与设备完全一致才生效，目前覆盖 440×956@3（6.9 英寸 Pro Max，16/17/18 Pro Max 都是这个尺寸，18 Pro Max 官方 2868×1320）和 402×874@3（6.3 英寸 Pro），深浅各一张，`node scripts/gen-icons.mjs` 生成。
-10. 详情页支持**左边缘右滑返回**（起手 ≤28px、拖过 90px）：大屏 iPhone 单手够不到左上角返回键。拖动距离存在 ref 里，不能读 state（快速甩动时事件比渲染快）。
-6. iOS 没有系统级下拉刷新（App.tsx 自实现，touch 事件 + 阻尼）；橡皮筋用 `overscroll-behavior` 锁。
-7. Google Drive 上传无需任何代码：iOS 文件选择器的「浏览」= 系统 Files App，Drive/Dropbox 是其官方接入方。不要去接 Google Picker API。
-8. **`backdrop-filter` 双重陷阱**：它让元素变成原子层叠上下文（内部 z-index 出不去，菜单会被后续内容盖住）且成为 `fixed` 后代的包含块（全屏遮罩缩成自身大小）。规则：毛玻璃只放在纯视觉壳上，绝对/固定定位的弹层（菜单、遮罩）必须挂在**无滤镜的外层**（见 TopNav 结构）。
+6. **不闪白**：`index.html` 首帧内联脚本按 `rh.theme` 设 `data-theme` 和 `<html>` 底色（`lib/theme.ts` 切换时同步）；冷启动画面 `apple-touch-startup-image` 只有像素尺寸与设备完全一致才生效，目前覆盖 440×956@3（6.9 英寸 Pro Max，16/17/18 Pro Max 都是这个尺寸，18 Pro Max 官方 2868×1320）和 402×874@3（6.3 英寸 Pro），深浅各一张，`node scripts/gen-icons.mjs` 生成。
+7. 详情页支持**左边缘右滑返回**（起手 ≤28px、拖过 90px）：大屏 iPhone 单手够不到左上角返回键。拖动距离存在 ref 里，不能读 state（快速甩动时事件比渲染快）。
+8. iOS 没有系统级下拉刷新（App.tsx 自实现，touch 事件 + 阻尼）；橡皮筋用 `overscroll-behavior` 锁。
+9. Google Drive 上传无需任何代码：iOS 文件选择器的「浏览」= 系统 Files App，Drive/Dropbox 是其官方接入方。不要去接 Google Picker API。
+10. **`backdrop-filter` 双重陷阱**：它让元素变成原子层叠上下文（内部 z-index 出不去，菜单会被后续内容盖住）且成为 `fixed` 后代的包含块（全屏遮罩缩成自身大小）。规则：毛玻璃只放在纯视觉壳上，绝对/固定定位的弹层（菜单、遮罩）必须挂在**无滤镜的外层**（见 TopNav 结构）。
 
-## AI 提取（网关 / Mistral / Gemini）
+## AI 提取（网关经代理 / Gemini 备用）
 
-- 提供商存 `rh.ai.provider`（`gateway` / `mistral` / `gemini`）；网关 app token、Mistral key、Gemini key 分别存 localStorage `rh.gateway` / `rh.mistral` / `rh.gemini`。新用户默认网关；没有 provider 标记的旧用户按已存的 key 继续用原来那家（网关 > Mistral > Gemini）。key/token 只进请求头、不进 URL。**切回旧提供商**：设置 → AI 识别 → 点 Mistral 或 Gemini（各自的 key 一直留着），不用改代码、不用重新部署。
-- **网关（默认）**：Wilson 自己的 OpenAI 兼容网关（repo `codex-gateway-lab`，背后是 ChatGPT 订阅上的 `codex app-server`），`POST {GATEWAY_BASE_URL}/chat/completions`。地址默认写在 `extract.ts`，构建时可用 `VITE_AI_GATEWAY_URL` 覆盖。App 没有后端，所以 per-app token（`receipthub`，有日请求/日 token 上限、可单独吊销）和 API key 一样存在浏览器里；网关按 app 配置的 CORS 白名单放行 `https://wilsonzheng.github.io` 和 `http://localhost:*`。token 在服务器 `~/.config/codex-gateway/apps/` 里，**永远不进仓库**。
-  - 请求：`messages[0]` 是 system（plain 模式下它就是全部指令，即 `buildPrompt`），`messages[1]` 是 user：一段文字 + 每张图一个 `image_url` data URL；`response_format: json_schema` + `strict: true`，schema 与 Mistral 共用（`STRICT_RESPONSE_SCHEMA`）；模型钉死 `GATEWAY_MODEL`（默认 `gpt-6.1-terra`：同一批 12 张真实票据上和网关推荐的 `gpt-6.2-sol` 一样准，但延迟中位数 4.5 秒对 7.4 秒、最慢 5.8 秒对 11.4 秒；构建时可用 `VITE_AI_GATEWAY_MODEL` 换），`reasoning_effort: low`。
+- **没有提供商开关**：先走网关（经 `ai-proxy`，用本机的 PAT 登录）；网关因为任何原因失败、且存了 Gemini key（localStorage `rh.gemini`，设置 → AI 识别 → 备用：Gemini）时，同一批文件自动改用 Gemini，顶部提示「网关没成功，已改用 Gemini 识别」。两边都失败时显示网关的错误，Gemini 的原因接在 detail 后面（`Gemini backup: …`）。没存 Gemini key 时，限流/服务不可用的报错后面提示可以存一个。旧版留在设备上的 `rh.ai.provider` / `rh.gateway`（手贴的网关 token）/ `rh.mistral` 在启动时删除（`removeLegacyAiSettings`）。
+- Mistral 已于 2026-12-05 整个移除（账号订阅 2026-11-28 已失效，返回 402）。
+- **网关**：Wilson 自己的 OpenAI 兼容网关（repo `codex-gateway-lab`，背后是 ChatGPT 订阅上的 `codex app-server`）。浏览器 `POST AI_PROXY_URL`（默认 `https://receipthub-ai.vercel.app/api/ai`，构建时可用 `VITE_AI_PROXY_URL` 覆盖），代理原样转发 OpenAI 请求体到 `{RH_GATEWAY_URL}/chat/completions`（强制 `stream: false`，拒绝 `luna` 模型），把状态码、响应体和 `Retry-After` 原样带回。代理不带 `Origin` 调网关（服务端调用，网关跳过 CORS 检查）；代理自己的 CORS 只放行 `https://wilsonzheng.github.io` 和 `http://localhost:*`。网关对代理回 401/403（app token 被拒）时代理改报 502，不能让 App 以为是设备没登录。代理的错误也是 OpenAI 形状（`error.message` / `error.code`，例如 `device_not_verified`）。
+  - 请求：`messages[0]` 是 system（plain 模式下它就是全部指令，即 `buildPrompt`），`messages[1]` 是 user：一段文字 + 每张图一个 `image_url` data URL；`response_format: json_schema` + `strict: true`（`STRICT_RESPONSE_SCHEMA`）；模型钉死 `GATEWAY_MODEL`（默认 `gpt-6.1-terra`：同一批 12 张真实票据上和网关推荐的 `gpt-6.2-sol` 一样准，但延迟中位数 4.5 秒对 7.4 秒、最慢 5.8 秒对 11.4 秒；构建时可用 `VITE_AI_GATEWAY_MODEL` 换），`reasoning_effort: low`。
   - **网关只收图片**：PDF 在浏览器里用 pdf.js（`lib/pdfRaster.ts`，懒加载，不进主包）按长边 1600px 渲染成 JPEG，最多占满 4 张的名额；数字 PDF 的文字层一并放进 user 文字里，金额和发票号能逐字对上。pdf.js 的 worker 是 `.mjs`，`vite.config.ts` 的 `globPatterns` 特意收了 `mjs`，否则新版部署后旧页面拿不到旧 worker。
-  - 超时和重试按提供商分（`RequestPolicy`）：真实票据 p50 约 6 秒、p95 约 11 秒，但上游偶尔要等 40 多秒才出第一个字；网关自己 120 秒回 504，客户端等 125 秒（比网关长，用户看到的是网关原话）、最多 2 次；按钮过了 5 秒显示已等待秒数；**504 和客户端超时不重试**（重来只会让人干等几分钟）；429 的 `Retry-After` 超过 10 秒（日额度用完）直接报，不等。请求体超过约 9.5 MB 在客户端拒绝（网关对 app token 的上限约 10 MB）。
-  - 502/503/504 和超时归「服务不可用」（`unavailable`），提示过一分钟再试或去设置换提供商；以前一律说成「网络仍然失败」。网关的 429 用单独文案（没有「控制台额度」可查）：**网关背后是 ChatGPT 订阅，所有 app 共用一份订阅用量**——2026-12-05 验证时三个 App 一起跑全量验证把订阅打满，之后所有调用 429 `You've hit your usage limit … try again at 5:04 PM`（这个时间是服务器 UTC，不是 NZ 时间），约 2.5 小时才恢复。验证要抽样（`EVAL_SAMPLE`），别反复跑全量。
+  - 超时和重试按提供商分（`RequestPolicy`）：真实票据 p50 约 6 秒、p95 约 11 秒，但上游偶尔要等 40 多秒才出第一个字；网关自己 120 秒回 504，客户端等 125 秒（比网关长，用户看到的是网关原话）、最多 2 次；按钮过了 5 秒显示已等待秒数；**504 和客户端超时不重试**（重来只会让人干等几分钟）；429 的 `Retry-After` 超过 10 秒（日额度用完）直接报，不等。请求体超过 4.4 MB 在客户端拒绝（Vercel 函数请求体上限 4.5 MB，比网关的 10 MB 小；照片是长边 1600px 的 WebP，4 张通常 1–3 MB）。
+  - 502/503/504 和超时归「服务不可用」（`unavailable`），提示过一分钟再试；以前一律说成「网络仍然失败」。网关的 429 用单独文案（没有「控制台额度」可查）：**网关背后是 ChatGPT 订阅，所有 app 共用一份订阅用量**——2026-12-05 验证时三个 App 一起跑全量验证把订阅打满，之后所有调用 429 `You've hit your usage limit … try again at 5:04 PM`（这个时间是服务器 UTC，不是 NZ 时间），约 2.5 小时才恢复。验证要抽样（`EVAL_SAMPLE`），别反复跑全量。
   - **上下文提示**（`lib/aiHints.ts`）：票面本身说不清哪家是你自己的公司——第一轮实测 7 张自己开给客户的销售发票全被当成支出。现在 prompt 里带三样：你自己的名字（`rh.ai.own`，保存 AI 识别结果时学：支出的 Bill To、收入的开票方，且保存的商家必须还是 AI 读出的那一方）、开过票的客户（本空间收入记录的商家）、已在用的商家写法（本空间支出记录）。合并后收支判断 100%。商家写法提示只许套用票面上确实出现的同一家，**不许换成名字相近的另一家或客户**（试过「母公司/分店也算」，结果把一家设计公司套成了客户名）。
-  - **分类是枚举**：strict schema 的 `category` 是本空间支出+收入列表的 enum，真没有合适的才填 `newCategory`（Mistral 共用这份 schema，Gemini 仍是单字段）。以前列表里有 `Meals & Entertainment`，模型照样造出 `Dining`。
+  - **分类是枚举**：strict schema 的 `category` 是本空间支出+收入列表的 enum，真没有合适的才填 `newCategory`（Gemini 仍是单字段）。以前列表里有 `Meals & Entertainment`，模型照样造出 `Dining`。
   - **日期不在未来**：prompt 带今天日期；归一化时晚于今天的日期先退一年，仍晚于今天就不填（实测一张发票把开票年份印成了下一年，到期日才是对的）。
   - 金额：账单和刷卡小票同框时取刷卡金额（含刷卡附加费），但**拆成礼品卡加刷卡等多笔付款的仍取整单总额**——只写前一半时模型把一张礼品卡加刷卡的单子记成了刷卡那一笔。
   - `onMeta` 回调报告每次识别的耗时、重试次数和 token 用量（`usage`），给验证脚本用。
-  - **验证脚本**（`scripts/gateway-eval.*`、`npm run eval:ai` 和 `npm run eval:ai:ui`）：Playwright 起 Vite dev server，在 Chromium 里直接 `import` App 自己的 `lib/extract.ts`，所以 PDF 走真实 pdf.js、请求来自 CORS 允许的 localhost。以数据仓库里已确认的记录为标准答案，打印各字段准确率、延迟 p50/p95、平均 token；逐张明细（含个人数据）写到系统临时目录，不进仓库。提示按「除这张以外的全部记录」构建（不泄题），另算「App 按历史纠正后用户实际看到的」商家和分类准确率；`EVAL_OWN_NAMES` 模拟设备已学到的名字。限速每分钟 18 次（app token 上限 20）。`eval:ai:ui` 在手机视口里跑完整拍照页（GitHub 同步 mock、网关真调）：存第一张后检查学到了自己的名字，第二张销售发票在没有其他历史的设备上要判成收入，最后用错误 token 打一次看提示（别多打：10 分钟 10 次错 token 会封 IP 一小时）。Playwright 的 webServer 默认在配置文件所在目录启动，配置里必须写 `cwd: '..'`，否则 Vite 根目录不对、模块全 404。
-- **Mistral（备用）**：`POST /v1/chat/completions`，钉死模型 `ministral-14b-2512`（禁止 `latest`，会漂移到本层级用不了的模型）。图片走 base64 `image_url`、PDF 走 base64 `document_url`，全部附件（上限 4）放进**同一个请求**的 `messages[0].content`，模型自己跨页合并；结构化输出用 `response_format: json_schema` + `strict: true`。金额 schema 刻意用 decimal string（不用 JSON number），规避 strict constrained decoding 偶发的浮点无限展开/截断。
-- **为什么不用 `/v1/ocr`（踩过的坑，别改回去）**：Mistral 免费订阅层**不包含任何 OCR 模型**。七个 `mistral-ocr-*` 全部在 `/v1/ocr` 上返回 429，`x-ratelimit-limit-req-minute: 0`。限额是**按模型**算的，0 的含义是"这个模型不在你的层级"，不是"你用超了"——Mistral 对此有两种表达：`mistral-large-latest` 给明确的 403 `This model is not available in your subscription tier`，其余给限额 0 的 429，后者极易误判成限流。免费层实测可用：`ministral-14b-2512`（每分钟 30 次）、`ministral-8b-2512`（188 次）、`ministral-3b-latest`（750 次）；不可用：`mistral-small` / `medium` / `magistral-small` / 全部 OCR。诊断方法是 curl 打一次看那个响应头。
-- **Gemini（备用）**：`gemini-2.5-flash`，图片/PDF 走 `inline_data`，多页合并进一个请求；请求体超过约 18.5MB 在客户端拒绝。浏览器 CORS 已实测支持。
+  - **验证脚本**（`scripts/gateway-eval.*`、`npm run eval:ai` 和 `npm run eval:ai:ui`）：Playwright 起 Vite dev server，在 Chromium 里直接 `import` App 自己的 `lib/extract.ts`，所以 PDF 走真实 pdf.js、请求来自 CORS 允许的 localhost。以数据仓库里已确认的记录为标准答案，打印各字段准确率、延迟 p50/p95、平均 token；逐张明细（含个人数据）写到系统临时目录，不进仓库。提示按「除这张以外的全部记录」构建（不泄题），另算「App 按历史纠正后用户实际看到的」商家和分类准确率；`EVAL_OWN_NAMES` 模拟设备已学到的名字。限速每分钟 18 次（app token 上限 20）。目标由 `scripts/eval-ai-target.ts` 决定：有 `RH_PAT` 走线上代理，否则用 `RH_GATEWAY_TOKEN` 直连网关。`eval:ai:ui` 在手机视口里跑完整拍照页（GitHub 同步 mock、网关真调）：存第一张后检查学到了自己的名字，第二张销售发票在没有其他历史的设备上要判成收入，没有 `RH_PAT` 时把 `**/api/ai` 改道直连网关；最后用错误的设备 token 打一次线上代理，看「AI 无法确认这台设备」的提示（代理在网关之前就拒绝，不耗网关额度，也不会触发网关的封 IP）。Playwright 的 webServer 默认在配置文件所在目录启动，配置里必须写 `cwd: '..'`，否则 Vite 根目录不对、模块全 404。
+- **Gemini（自动备用）**：`gemini-2.5-flash`，图片/PDF 走 `inline_data`，多页合并进一个请求；请求体超过约 18.5MB 在客户端拒绝。浏览器 CORS 已实测支持。
 - **日期日在前**：模型偶尔把 `05/10/2026` 读成美式 5 月 10 日。schema 额外要 `dateText`（票面原文），`parsePrintedDate` 在客户端按 NZ 日在前重新解析（`YYYY/MM/DD` 年在前除外），优先于模型给的 `date`；原文带月份单词或解析出不存在的日期（海外单据 `05/13/2026`）时才退回模型的 `date`。prompt 里也写明了日在前。
 - **收入发票记客户**：schema 另要 `billTo`，`kind: income` 时商家记 `billTo`（以前 7 张销售发票的商家全是自己公司 Fastbolt，看不出是哪个客户付的）。`issuer`/`billTo` 都留在 `Extraction` 里，拍照页手动切换收支时商家名跟着换。
 - **票面 GST**：schema 另要 `gst`。比 3/23 少 2 分以上才用票面值（`gstCents`）：卖方没注册 GST、政府罚款（给 0），混合票据（买车发票里注册费不含 GST）给票面数；差几分是四舍五入照常自动；比 3/23 还多是读错了，丢弃。详情页编辑保留这个值（`gstOverride`），改金额才回到 3/23。
@@ -114,9 +116,7 @@ UI 只读写 IndexedDB（Dexie 4 表：receipts/photos/outbox/kv）
 - prompt 把字典里的双语分类名**按收支分开**列给 AI 作为"现有列表都不合适时"的首选新分类（挑中的自动有中文），并写明维修服务是 Repairs 不是 Equipment、付出去的设计/咨询/律师服务是 Professional Fees、政府规费/公司年审是 Government Fees（用户手动建过中文分类「政府」，现在是 Government Fees 的别名）。**收入专用分类**（`isIncomeOnlyCategory`：Sales、Services、Interest、Salary、Refunds、Dividends、Grants）不会落到支出上：AI 给支出返回这类分类直接丢弃，配置读出时从支出列表里清掉，同步收分类时也跳过（以前 AI 三次把付给会计、维修工、设计公司的钱记成 Services，又被收进支出列表，越错越多）。
 - items 清洗（`joinItemLines`）：模型把一行拆成 `["LG M/WAVE", "×1"]` 或 `["SPARK PLUG", "130940", "1 @ $12.69"]` 时，数量并回上一项、纯数字编号丢掉；只有交易类型的 EFTPOS 小票（`Purchase ×1`）没有明细；note 里的换行压成空格，prompt 要求 note 不写 GST 号。
 - 两条路径共享结构化校验：日期正则（并校验是真实存在的日历日期）、金额限幅、分类大小写归并或限长提名、items/note 截断；数字字符串金额也可容错解析。
-- 429、408/425、5xx 和浏览器网络故障最多重试 3 次并尊重 `Retry-After`（最长等 10 秒）。错误分为 key / 订阅 / 限流 / 网络 / 文件请求 / 空识别 / 解析；**402 或响应体提到 subscription/billing 一律归「订阅」，但 429 先归限流**（网关订阅限额的原话也带 subscription 一词，曾被误报成「请重新激活计划」）（2026-11-28 线上：Mistral 账号订阅失效返回 `You need a subscription to access this API. (2314)`，以前落进兜底显示成「网络仍然失败」，误导用户去查网络）；**2xx 无内容不许再静默返回 `{}`**，错误响应也必须把服务端原话带进 `ExtractError.detail` 并显示出来。
-- **浏览器读不到 Mistral 的限流头**：它的响应只有 `access-control-allow-origin: *`，没有 `Access-Control-Expose-Headers`，所以 `x-ratelimit-*` 和 `Retry-After` 在 fetch 里一律是 `null`——`retryDelay` 的 `Retry-After` 分支实际只在 curl/服务端场景生效，浏览器里永远走固定退避。响应体是唯一能读到的线索。
-- **`/v1/models` 返回 200 不代表账号能用**：那个端点不受限流，它列出的模型包含你的层级根本调不动的。要判断某个模型能不能用，只能真打一次请求看 `x-ratelimit-limit-req-minute`。控制台的美元用量和限流是两块互不相干的表——花了 $0.04/$10 照样可能一次请求都发不出去。
+- 429、408/425、5xx 和浏览器网络故障最多重试 3 次并尊重 `Retry-After`（最长等 10 秒）。错误分为 key / 订阅 / 限流 / 网络 / 文件请求 / 空识别 / 解析；**402 或响应体提到 subscription/billing 一律归「订阅」，但 429 先归限流**（网关订阅限额的原话也带 subscription 一词，曾被误报成「请重新激活计划」）（2026-11-28 线上：一家旧提供商订阅失效返回 402 `You need a subscription to access this API.`，以前落进兜底显示成「网络仍然失败」，误导用户去查网络）；**2xx 无内容不许再静默返回 `{}`**，错误响应也必须把服务端原话带进 `ExtractError.detail` 并显示出来。
 
 ## 前端约定
 
@@ -137,7 +137,7 @@ UI 只读写 IndexedDB（Dexie 4 表：receipts/photos/outbox/kv）
 
 ## e2e 约定（Playwright）
 
-- mock GitHub API 用 `page.route` 内存 Map（见 `mockGithub`）；mock 网关（`**/v1/chat/completions`）/Mistral/Gemini 同理。PDF 的 e2e 用 `tinyPdf()` 现场生成一页 PDF，走真实的 pdf.js 渲染。
+- mock GitHub API 用 `page.route` 内存 Map（见 `mockGithub`）；mock AI 代理（`**/api/ai`）和 Gemini 同理。`beforeEach` 先把这两个都 abort，测试没 mock 就点 AI 识别会失败，而不是打到真服务。PDF 的 e2e 用 `tinyPdf()` 现场生成一页 PDF，走真实的 pdf.js 渲染。
 - `getByRole` 的 `name` 默认**子串+大小写不敏感**；`exact: true` 则**大小写敏感**（曾因 'all'≠'All' 翻车）。Tab 按钮可访问名含 emoji 前缀（"📷 拍照"），中文断言时注意 strict mode 多元素冲突。
 - 锁屏解锁 helper 直接填 PAT；测试值 `github_pat_test`。
 - **用 WebKit 模拟 iPhone 时要用 `webkit.launchPersistentContext`**：默认的 `newContext` 相当于 Safari 无痕模式，IndexedDB 存不了 Blob（`UnknownError: Error preparing Blob/File data to be stored in object store`），照片保存/云端照片下载都会失败，看起来像 App 的 bug，其实不是。

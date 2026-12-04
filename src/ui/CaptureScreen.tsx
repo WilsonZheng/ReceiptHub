@@ -7,15 +7,19 @@ import { MAX_PDF_BYTES } from '../lib/image';
 import { formatDate, localToday } from '../lib/dates';
 import { filedGstPeriodOf, nextOpenGstPeriod, useTaxStateVersion } from '../lib/taxState';
 import { formatNZD, gstFromTotalCents, parseNZD } from '../lib/money';
-import { extractReceipt, ExtractError } from '../lib/extract';
+import {
+  AI_PROXY_MAX_BODY_CHARS,
+  AI_PROXY_URL,
+  extractReceipt,
+  ExtractError,
+} from '../lib/extract';
 import { buildHints, getOwnNames, learnOwnName } from '../lib/aiHints';
 import {
   addCategoryToConfig,
   canonicalCategory,
-  getAiKey,
-  getAiProvider,
   getConfig,
-  type AiProvider,
+  getGeminiKey,
+  getPat,
 } from '../lib/settings';
 import { AddChip } from './components/AddChip';
 import { useLocale, useT } from '../lib/i18n';
@@ -30,12 +34,6 @@ import { showToast } from '../lib/toast';
 import { PhotoViewer } from './components/PhotoViewer';
 import { fill } from './taxAgenda';
 import type { Kind, Receipt, Space } from '../data/types';
-
-// 品牌名不翻译；网关的名字走 i18n
-const AI_PROVIDER_LABEL: Partial<Record<AiProvider, string>> = {
-  mistral: 'Mistral',
-  gemini: 'Gemini',
-};
 
 export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () => void }) {
   const cameraRef = useRef<HTMLInputElement>(null);
@@ -265,13 +263,15 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
   const cfg = getConfig();
   const categories = cfg.categories[space][kind];
   const catLabels = cfg.labels;
-  const aiProvider = getAiProvider();
-  const aiKey = getAiKey(aiProvider);
+  // The unlock password (the data-repo token) is the device's sign-in for AI fill: no setup.
+  const pat = getPat();
+  const geminiKey = getGeminiKey();
+  const aiReady = !!(pat || geminiKey);
   const cropFile = cropIndex !== null ? files[cropIndex] : null;
 
-  // 用原图（非缩略图）送当前 AI 提供商：分辨率决定识别质量。
+  // 用原图（非缩略图）送 AI：分辨率决定识别质量。
   async function handleExtract() {
-    if (!aiKey || !files.length || extracting) return;
+    if (!aiReady || !files.length || extracting) return;
     setExtracting(true);
     setError('');
     try {
@@ -279,8 +279,11 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
       const r = await extractReceipt(
         files.map((f) => ({ blob: f.full, kind: f.kind })),
         {
-          apiKey: aiKey,
-          provider: aiProvider,
+          gateway: pat
+            ? { url: AI_PROXY_URL, token: pat, maxBodyChars: AI_PROXY_MAX_BODY_CHARS }
+            : undefined,
+          geminiKey: geminiKey ?? undefined,
+          onFallback: () => showToast(t('aiUsedBackup')),
           categories: getConfig().categories[space],
           locale,
           // 收入发票只有知道哪家是你自己的公司、哪些是你的客户才判断得出来
@@ -320,14 +323,21 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
     } catch (e) {
       // 服务端的原话是唯一能区分"突发限流"和"额度没生效"的线索，直接显示出来。
       const detail = e instanceof ExtractError && e.detail ? ` (${e.detail})` : '';
+      // 服务挂了、到上限了：没存 Gemini key 时顺便告诉用户可以加一个当自动备用
+      const backupTip =
+        !geminiKey &&
+        e instanceof ExtractError &&
+        (e.reason === 'rate_limit' || e.reason === 'unavailable')
+          ? ` ${t('aiBackupTip')}`
+          : '';
       if (e instanceof ExtractError && e.reason === 'auth') setError(t('aiErrAuth') + detail);
       else if (e instanceof ExtractError && e.reason === 'billing')
         setError(t('aiErrBilling') + detail);
       else if (e instanceof ExtractError && e.reason === 'rate_limit')
-        // 网关背后是 ChatGPT 订阅，没有"控制台额度"可查：直接说稍后再试或换提供商
-        setError(t(aiProvider === 'gateway' ? 'aiErrRateGateway' : 'aiErrRate') + detail);
+        // 网关背后是 ChatGPT 订阅，没有"控制台额度"可查：直接说稍后再试
+        setError(t('aiErrRate') + detail + backupTip);
       else if (e instanceof ExtractError && e.reason === 'unavailable')
-        setError(t('aiErrUnavailable') + detail);
+        setError(t('aiErrUnavailable') + detail + backupTip);
       else if (e instanceof ExtractError && e.reason === 'network')
         setError(t('aiErrNetwork') + detail);
       else if (e instanceof ExtractError && e.reason === 'request')
@@ -473,9 +483,9 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
           }}
         />
       )}
-      {/* 有照片且配了 key 才出现：一键 AI 识别填表 */}
+      {/* 有照片就出现（本机已解锁即可用）：一键 AI 识别填表 */}
       <div className="flex flex-col gap-3">
-        {files.length > 0 && aiKey && (
+        {files.length > 0 && aiReady && (
           <button
             onClick={() => void handleExtract()}
             disabled={extracting}
@@ -491,7 +501,7 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
               ? waitedS >= 5
                 ? fill(t('aiExtractingFor'), { s: String(waitedS) })
                 : t('aiExtracting')
-              : `${t('aiExtract')} · ${AI_PROVIDER_LABEL[aiProvider] ?? t('aiGatewayName')}`}
+              : t('aiExtract')}
           </button>
         )}
 

@@ -1,5 +1,8 @@
 // UI check of AI fill against the live gateway, on a phone-sized viewport. GitHub sync is mocked
 // (no real data is written); the AI call is real. Not part of verify.sh / CI.
+// With RH_PAT the app unlocks with the real data-repo token and AI fill goes through the deployed
+// proxy exactly as on a phone. Without it, the test reroutes AI fill straight to the gateway
+// with RH_GATEWAY_TOKEN from .env.local.
 //   EVAL_UI_IDS=<expense invoice billed to your company>,<income invoice you issued>[,...]
 //   npx playwright test -c scripts/gateway-eval.config.ts gateway-ui
 // The first receipt is saved, so the app learns your own name from its Bill To; the second then
@@ -8,6 +11,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { GATEWAY_DIRECT_URL, PROXY_URL, secret } from './eval-ai-target';
 
 const ROOT = resolve(import.meta.dirname, '..');
 const DATA = resolve(ROOT, process.env.RH_DATA_DIR ?? '../ReceiptHub-data');
@@ -19,15 +23,6 @@ const MIME: Record<string, string> = {
 };
 
 test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
-
-function token(): string {
-  if (process.env.RH_GATEWAY_TOKEN) return process.env.RH_GATEWAY_TOKEN;
-  const line = readFileSync(join(ROOT, '.env.local'), 'utf8')
-    .split('\n')
-    .find((l) => l.startsWith('RH_GATEWAY_TOKEN='));
-  if (!line) throw new Error('RH_GATEWAY_TOKEN missing');
-  return line.slice('RH_GATEWAY_TOKEN='.length).trim();
-}
 
 interface Rec {
   id: string;
@@ -74,7 +69,12 @@ async function aiFill(page: Page, rec: Rec): Promise<number> {
   );
   // Record only whether the AI found a Bill To (the own-name learning depends on it), not its value.
   void page
-    .waitForResponse((r) => r.url().endsWith('/chat/completions'), { timeout: 130_000 })
+    .waitForResponse(
+      (r) => r.request().method() === 'POST' && /\/api\/ai$|\/chat\/completions$/.test(r.url()),
+      {
+        timeout: 130_000,
+      },
+    )
     .then(async (r) => {
       const content = ((await r.json()) as { choices?: { message?: { content?: string } }[] })
         .choices?.[0]?.message?.content;
@@ -82,7 +82,7 @@ async function aiFill(page: Page, rec: Rec): Promise<number> {
       console.log(`billTo ${billTo ? 'present' : 'absent'}`);
     })
     .catch(() => {});
-  const button = page.getByRole('button', { name: 'AI fill · Gateway' });
+  const button = page.getByRole('button', { name: 'AI fill' });
   const t0 = Date.now();
   await button.click();
   await expect(page.getByRole('button', { name: 'Reading receipt…' })).toBeDisabled();
@@ -97,9 +97,19 @@ test('AI fill on the capture screen against the live gateway', async ({ page }) 
   expect(ids.length, 'set EVAL_UI_IDS').toBeGreaterThanOrEqual(2);
   if (!existsSync(SHOTS)) mkdirSync(SHOTS, { recursive: true });
   await mockGithub(page);
+  const pat = secret('RH_PAT');
+  if (!pat) {
+    const appToken = secret('RH_GATEWAY_TOKEN');
+    if (!appToken) throw new Error('set RH_PAT or RH_GATEWAY_TOKEN');
+    await page.route('**/api/ai', (route) =>
+      route.continue({
+        url: GATEWAY_DIRECT_URL,
+        headers: { ...route.request().headers(), authorization: `Bearer ${appToken}` },
+      }),
+    );
+  }
   await page.goto('./');
-  await page.evaluate((t) => localStorage.setItem('rh.gateway', t), token());
-  await page.getByPlaceholder('Password').fill('github_pat_test');
+  await page.getByPlaceholder('Password').fill(pat ?? 'github_pat_test');
   await page.getByRole('button', { name: 'Unlock' }).click();
 
   const merchant = page.getByPlaceholder('Merchant', { exact: true });
@@ -150,18 +160,24 @@ test('AI fill on the capture screen against the live gateway', async ({ page }) 
     }
   }
 
-  // Error state: a wrong token must say the key is invalid, show the gateway's words, and let
-  // the user try again. One bad call only (10 in 10 minutes would block this IP for an hour).
-  // EVAL_SKIP_BAD_TOKEN=1 leaves it out (e.g. when re-checking the deployed site).
+  // Error state: a device the proxy cannot verify must be told to unlock again, and the button
+  // must work again. The proxy refuses before the gateway, so this costs no gateway quota.
+  // EVAL_SKIP_BAD_TOKEN=1 leaves it out.
   if (process.env.EVAL_SKIP_BAD_TOKEN) {
     console.log(`screenshots: ${SHOTS}`);
     return;
   }
-  await page.evaluate(() => localStorage.setItem('rh.gateway', 'not-a-real-token'));
-  await page.reload();
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await mockGithub(page);
+  await page.route('**/api/ai', (route) =>
+    route.continue({
+      url: PROXY_URL,
+      headers: { ...route.request().headers(), authorization: 'Bearer not-a-real-token' },
+    }),
+  );
   const rec = findRecord(ids[0]);
   await aiFill(page, rec);
-  await expect(page.getByText(/AI key invalid/)).toBeVisible();
+  await expect(page.getByText(/AI could not verify this device/)).toBeVisible();
   await page.screenshot({ path: join(SHOTS, 'bad-token.png'), fullPage: true });
   console.log(`screenshots: ${SHOTS}`);
 });

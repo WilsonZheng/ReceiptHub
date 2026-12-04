@@ -67,8 +67,15 @@ async function addReceiptAgain(page: Page, merchant: string, total: string, cate
   await addReceipt(page, merchant, total, category);
 }
 
+// AI fill goes to the ReceiptHub AI proxy; Gemini is the backup. Tests never reach the real ones:
+// anything a test does not mock itself fails here (a later page.route in the test wins).
+const AI = '**/api/ai';
+const GEMINI = 'https://generativelanguage.googleapis.com/**';
+
 test.beforeEach(async ({ page }) => {
   await mockGithub(page);
+  await page.route(AI, (route) => route.abort());
+  await page.route(GEMINI, (route) => route.abort());
   await unlock(page);
 });
 
@@ -286,11 +293,11 @@ test('capture draft survives tab switches and can be discarded', async ({ page }
   await expect(page.getByRole('button', { name: 'Preview photo' })).not.toBeVisible();
 });
 
-test('Mistral AI extract: upload → structured extraction → form filled → save', async ({
-  page,
-}) => {
-  await page.route('https://api.mistral.ai/v1/chat/completions', (route) =>
-    route.fulfill({
+test('AI fill with no setup: the unlock password signs in, form filled, save', async ({ page }) => {
+  const auth: (string | undefined)[] = [];
+  await page.route(AI, (route) => {
+    auth.push(route.request().headers()['authorization']);
+    return route.fulfill({
       json: {
         choices: [
           {
@@ -308,13 +315,8 @@ test('Mistral AI extract: upload → structured extraction → form filled → s
           },
         ],
       },
-    }),
-  );
-  await page.evaluate(() => {
-    localStorage.setItem('rh.ai.provider', 'mistral');
-    localStorage.setItem('rh.mistral', 'test-ai-key');
+    });
   });
-  await page.reload();
 
   const chooserPromise = page.waitForEvent('filechooser');
   await page.getByText('Upload from library').click();
@@ -325,6 +327,8 @@ test('Mistral AI extract: upload → structured extraction → form filled → s
   await page.getByRole('button', { name: 'AI fill' }).click();
   // 表单被自动填入
   await expect(page.getByPlaceholder('Merchant', { exact: true })).toHaveValue('Pak n Save');
+  // Nothing was set up for AI: the proxy got the device's unlock password as its sign-in
+  expect(auth).toEqual(['Bearer github_pat_test']);
   await expect(page.getByPlaceholder('Total (incl. GST)')).toHaveValue('57.80');
   await expect(page.getByPlaceholder('Items (one per line, optional)')).toHaveValue(
     'Milk 2L ×2\nBread',
@@ -355,16 +359,11 @@ test('AI fill reuses your past spelling and category, the printed GST, and the c
       category: 'Services',
     },
   ];
-  await page.route('https://api.mistral.ai/v1/chat/completions', (route) =>
+  await page.route(AI, (route) =>
     route.fulfill({
       json: { choices: [{ message: { content: JSON.stringify(replies.shift()) } }] },
     }),
   );
-  await page.evaluate(() => {
-    localStorage.setItem('rh.ai.provider', 'mistral');
-    localStorage.setItem('rh.mistral', 'test-ai-key');
-  });
-  await page.reload();
   await addReceipt(page, 'Guo Ming Maintenance Ltd', '50.00', 'Other');
   await page.getByRole('button', { name: /Capture$/ }).click();
 
@@ -411,7 +410,7 @@ test('saving a receipt pushes it right away instead of waiting for the next minu
 });
 
 test('a receipt dated in a filed GST period can move to the open period', async ({ page }) => {
-  await page.route('https://api.mistral.ai/v1/chat/completions', (route) =>
+  await page.route(AI, (route) =>
     route.fulfill({
       json: {
         choices: [
@@ -430,8 +429,6 @@ test('a receipt dated in a filed GST period can move to the open period', async 
     }),
   );
   await page.evaluate(() => {
-    localStorage.setItem('rh.ai.provider', 'mistral');
-    localStorage.setItem('rh.mistral', 'test-ai-key');
     localStorage.setItem('rh.tax.done', JSON.stringify(['gst:2026-09'])); // 4–9 月已申报
   });
   await page.reload();
@@ -453,58 +450,38 @@ test('a receipt dated in a filed GST period can move to the open period', async 
   );
 });
 
-test('AI provider settings: gateway by default, separate keys, switch back to the old provider', async ({
+test('AI settings: nothing to set up for the gateway, Gemini is an optional backup, old keys go', async ({
   page,
 }) => {
+  // What an older version left on a device: the provider switch, a pasted app token, a Mistral key
+  await page.evaluate(() => {
+    localStorage.setItem('rh.ai.provider', 'mistral');
+    localStorage.setItem('rh.gateway', 'old-app-token');
+    localStorage.setItem('rh.mistral', 'old-mistral-key');
+    localStorage.setItem('rh.gemini', 'gemini-test-key');
+  });
+  await page.reload();
   await openMore(page, 'Settings');
-  await expect(page.getByRole('button', { name: 'Gateway', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  // 网关的 token 是 Wilson 在服务器上发的，没有公开的控制台可链
-  await expect(page.getByRole('link', { name: 'Open key console' })).toHaveCount(0);
-  await page.getByPlaceholder('ReceiptHub app token').fill('gateway-test-token');
-  await page.getByRole('button', { name: 'Save', exact: true }).first().click();
-
-  await page.getByRole('button', { name: 'Mistral', exact: true }).click();
+  await expect(page.getByText(/signs in with your unlock password automatically/)).toBeVisible();
+  await expect(page.getByPlaceholder('ReceiptHub app token')).toHaveCount(0);
+  await expect(page.getByText('Mistral')).toHaveCount(0);
+  await expect(page.getByPlaceholder('Gemini API key')).toHaveValue('gemini-test-key');
   await expect(page.getByRole('link', { name: 'Open key console' })).toBeVisible();
-  await page.getByPlaceholder('Mistral API key').fill('mistral-test-key');
-  await page.getByRole('button', { name: 'Save', exact: true }).first().click();
-
-  await page.getByRole('button', { name: 'Gemini', exact: true }).click();
-  await page.getByPlaceholder('Gemini API key').fill('gemini-test-key');
-  await page.getByRole('button', { name: 'Save', exact: true }).first().click();
-  await page.getByRole('button', { name: 'Mistral', exact: true }).click();
-  await expect(page.getByPlaceholder('Mistral API key')).toHaveValue('mistral-test-key');
-  await page.getByRole('button', { name: 'Gateway', exact: true }).click();
-  await expect(page.getByPlaceholder('ReceiptHub app token')).toHaveValue('gateway-test-token');
   await expect(
     page.evaluate(() => ({
       provider: localStorage.getItem('rh.ai.provider'),
       gateway: localStorage.getItem('rh.gateway'),
       mistral: localStorage.getItem('rh.mistral'),
-      gemini: localStorage.getItem('rh.gemini'),
     })),
-  ).resolves.toEqual({
-    provider: 'gateway',
-    gateway: 'gateway-test-token',
-    mistral: 'mistral-test-key',
-    gemini: 'gemini-test-key',
-  });
+  ).resolves.toEqual({ provider: null, gateway: null, mistral: null });
 
-  // 没有 provider 标记、只存过 Gemini key 的旧用户仍自动使用原来的 rh.gemini key。
-  await page.evaluate(() => {
-    localStorage.removeItem('rh.ai.provider');
-    localStorage.removeItem('rh.gateway');
-    localStorage.removeItem('rh.mistral');
-  });
-  await page.reload();
-  await openMore(page, 'Settings');
-  await expect(page.getByRole('button', { name: 'Gemini', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true',
+  await page.getByPlaceholder('Gemini API key').fill('new-gemini-key');
+  await page.getByRole('button', { name: 'Save', exact: true }).first().click();
+  await expect(page.evaluate(() => localStorage.getItem('rh.gemini'))).resolves.toBe(
+    'new-gemini-key',
   );
-  await expect(page.getByPlaceholder('Gemini API key')).toHaveValue('gemini-test-key');
+  await page.getByRole('button', { name: 'Remove', exact: true }).first().click();
+  await expect(page.evaluate(() => localStorage.getItem('rh.gemini'))).resolves.toBeNull();
 });
 
 /** 一页的最小 PDF，带一行文字层；xref 偏移按实际字节算，pdf.js 不用走修复路径 */
@@ -542,7 +519,7 @@ test('gateway AI fill: photo and PDF go out as images with a strict schema, form
     response_format: { type: string; json_schema: { strict: boolean } };
   }[] = [];
   const auth: (string | undefined)[] = [];
-  await page.route('**/v1/chat/completions', (route) => {
+  await page.route(AI, (route) => {
     bodies.push(route.request().postDataJSON());
     auth.push(route.request().headers()['authorization']);
     route.fulfill({
@@ -570,9 +547,6 @@ test('gateway AI fill: photo and PDF go out as images with a strict schema, form
       },
     });
   });
-  await page.evaluate(() => localStorage.setItem('rh.gateway', 'gateway-test-token'));
-  await page.reload();
-
   const chooserPromise = page.waitForEvent('filechooser');
   await page.getByText('Upload from library').click();
   await (
@@ -582,7 +556,7 @@ test('gateway AI fill: photo and PDF go out as images with a strict schema, form
     { name: 'invoice.pdf', mimeType: 'application/pdf', buffer: tinyPdf('TAX INVOICE INV-0042') },
   ]);
 
-  await page.getByRole('button', { name: 'AI fill · Gateway' }).click();
+  await page.getByRole('button', { name: 'AI fill' }).click();
   await expect(page.getByPlaceholder('Merchant', { exact: true })).toHaveValue('Mitre 10');
   await expect(page.getByPlaceholder('Total (incl. GST)')).toHaveValue('115.00');
   await expect(page.getByRole('button', { name: /^Date: / })).toHaveAccessibleName(
@@ -591,7 +565,7 @@ test('gateway AI fill: photo and PDF go out as images with a strict schema, form
   await expect(page.getByPlaceholder('Note (optional)')).toHaveValue('INV-0042');
 
   expect(bodies).toHaveLength(1);
-  expect(auth[0]).toBe('Bearer gateway-test-token');
+  expect(auth[0]).toBe('Bearer github_pat_test');
   const body = bodies[0];
   expect(body.response_format).toMatchObject({
     type: 'json_schema',
@@ -615,26 +589,60 @@ test('gateway down: AI fill says the service is unavailable, not that your netwo
   page,
 }) => {
   let calls = 0;
-  await page.route('**/v1/chat/completions', (route) => {
+  await page.route(AI, (route) => {
     calls++;
     route.fulfill({
       status: 504,
       json: { error: { message: 'codex turn timed out', type: 'timeout' } },
     });
   });
-  await page.evaluate(() => localStorage.setItem('rh.gateway', 'gateway-test-token'));
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Upload from library').click();
+  await (
+    await chooserPromise
+  ).setFiles({ name: 'receipt.png', mimeType: 'image/png', buffer: PNG });
+  await page.getByRole('button', { name: 'AI fill' }).click();
+  await expect(page.getByText(/AI service is down or did not answer in time/)).toBeVisible();
+  await expect(page.getByText(/codex turn timed out/)).toBeVisible();
+  // 没存 Gemini key：顺便提示可以加一个当自动备用
+  await expect(page.getByText(/save a Gemini key in Settings/)).toBeVisible();
+  // 按钮恢复可点，可以马上重试
+  await expect(page.getByRole('button', { name: 'AI fill' })).toBeEnabled();
+  expect(calls).toBe(1);
+});
+
+test('gateway down with a Gemini key saved: AI fill switches to Gemini by itself', async ({
+  page,
+}) => {
+  await page.route(AI, (route) =>
+    route.fulfill({ status: 504, json: { error: { message: 'codex turn timed out' } } }),
+  );
+  const geminiKeys: (string | undefined)[] = [];
+  await page.route(GEMINI, (route) => {
+    geminiKeys.push(route.request().headers()['x-goog-api-key']);
+    return route.fulfill({
+      json: {
+        candidates: [
+          {
+            content: {
+              parts: [{ text: JSON.stringify({ merchant: 'Backup Bakery', total: 9.2 }) }],
+            },
+          },
+        ],
+      },
+    });
+  });
+  await page.evaluate(() => localStorage.setItem('rh.gemini', 'gemini-test-key'));
   await page.reload();
   const chooserPromise = page.waitForEvent('filechooser');
   await page.getByText('Upload from library').click();
   await (
     await chooserPromise
   ).setFiles({ name: 'receipt.png', mimeType: 'image/png', buffer: PNG });
-  await page.getByRole('button', { name: 'AI fill · Gateway' }).click();
-  await expect(page.getByText(/AI service is down or did not answer in time/)).toBeVisible();
-  await expect(page.getByText(/codex turn timed out/)).toBeVisible();
-  // 按钮恢复可点，可以马上重试
-  await expect(page.getByRole('button', { name: 'AI fill · Gateway' })).toBeEnabled();
-  expect(calls).toBe(1);
+  await page.getByRole('button', { name: 'AI fill' }).click();
+  await expect(page.getByPlaceholder('Merchant', { exact: true })).toHaveValue('Backup Bakery');
+  await expect(page.getByText('Gateway failed, read with Gemini instead')).toBeVisible();
+  expect(geminiKeys).toEqual(['gemini-test-key']);
 });
 
 test('custom localized date picker: sheet opens, pick a day, value updates', async ({ page }) => {

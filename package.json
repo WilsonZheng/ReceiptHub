@@ -2,7 +2,7 @@
   "name": "receipthub",
   "private": true,
   "version": "1.0.0",
-  "description": "Personal invoice/receipt manager PWA — local-first, GitHub-synced, AI extraction via own gateway (Mistral/Gemini backup), NZ GST aware, bilingual. Zero backend.",
+  "description": "Personal invoice/receipt manager PWA — local-first, GitHub-synced, AI extraction via own gateway through a tiny proxy (Gemini backup), NZ GST aware, bilingual.",
   "homepage": "https://wilsonzheng.github.io/ReceiptHub/",
   "repository": {
     "type": "git",
@@ -14,8 +14,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "format": "prettier --write src e2e",
-    "format:check": "prettier --check src e2e",
+    "format": "prettier --write src e2e scripts ai-proxy",
+    "format:check": "prettier --check src e2e scripts ai-proxy",
     "eval:ai": "playwright test -c scripts/gateway-eval.config.ts gateway-eval",
     "eval:ai:ui": "playwright test -c scripts/gateway-eval.config.ts gateway-ui"
   },

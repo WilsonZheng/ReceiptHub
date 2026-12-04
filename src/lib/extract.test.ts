@@ -8,12 +8,16 @@ afterEach(() => {
 
 const CATS = { expense: ['Fuel', 'Equipment', 'Other'], income: ['Sales', 'Other'] };
 const GEMINI_OPTS = {
-  apiKey: 'k',
-  provider: 'gemini' as const,
+  geminiKey: 'k',
   categories: CATS,
   locale: 'en' as const,
 };
-const MISTRAL_OPTS = { ...GEMINI_OPTS, provider: 'mistral' as const };
+// The gateway path (OpenAI chat completions), as the app calls it through the proxy.
+const CHAT_OPTS = {
+  gateway: { url: 'https://proxy.test/api/ai', token: 'k', maxBodyChars: 4_400_000 },
+  categories: CATS,
+  locale: 'en' as const,
+};
 const file = { blob: new Blob(['x'], { type: 'image/webp' }), kind: 'webp' as const };
 
 const geminiReply = (obj: unknown) =>
@@ -22,7 +26,7 @@ const geminiReply = (obj: unknown) =>
     { status: 200 },
   );
 
-const mistralReply = (obj: unknown) =>
+const chatReply = (obj: unknown) =>
   new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(obj) } }] }), {
     status: 200,
   });
@@ -53,9 +57,9 @@ describe('extractReceipt', () => {
     });
   });
 
-  it('maps Mistral document annotation to the same form fields', async () => {
+  it('maps a gateway chat completion to the same form fields', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      mistralReply({
+      chatReply({
         merchant: 'Z Energy',
         date: '2026-08-20',
         total: '92.30',
@@ -65,7 +69,7 @@ describe('extractReceipt', () => {
         note: 'EFTPOS',
       }),
     );
-    await expect(extractReceipt([file], MISTRAL_OPTS)).resolves.toEqual({
+    await expect(extractReceipt([file], CHAT_OPTS)).resolves.toEqual({
       merchant: 'Z Energy',
       issuer: 'Z Energy',
       date: '2026-08-20',
@@ -75,83 +79,6 @@ describe('extractReceipt', () => {
       items: ['Unleaded 91 ×42.5L'],
       note: 'EFTPOS',
     });
-  });
-
-  it('sends a base64 image, strict schema and bearer key to the pinned Mistral model', async () => {
-    const spy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(mistralReply({ merchant: 'Test Store' }));
-
-    await extractReceipt([file], { ...MISTRAL_OPTS, apiKey: 'secret-key' });
-
-    const [url, init] = spy.mock.calls[0];
-    expect(url).toBe('https://api.mistral.ai/v1/chat/completions');
-    expect(String(url)).not.toContain('secret-key');
-    const headers = init?.headers as Record<string, string>;
-    expect(headers.Authorization).toBe('Bearer secret-key');
-    const body = JSON.parse(String(init?.body));
-    // 钉死版本号：`latest` 会漂移到这个订阅层级用不了的模型上。
-    expect(body.model).toBe('ministral-14b-2512');
-    expect(body.temperature).toBe(0);
-    const content = body.messages[0].content;
-    expect(content[0].type).toBe('text');
-    expect(content[1]).toMatchObject({ type: 'image_url' });
-    expect(content[1].image_url).toMatch(/^data:image\/webp;base64,/);
-    expect(body.response_format).toMatchObject({
-      type: 'json_schema',
-      json_schema: { name: 'receipt_extraction', strict: true },
-    });
-    expect(body.response_format.json_schema.schema.properties.total).toMatchObject({
-      anyOf: [{ type: 'string' }, { type: 'null' }],
-    });
-    expect(JSON.stringify(body)).toContain('Fuel');
-  });
-
-  it('uses document_url for PDFs sent to Mistral', async () => {
-    const spy = vi
-      .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(mistralReply({ merchant: 'PDF Supplier' }));
-    await extractReceipt(
-      [{ blob: new Blob(['p'], { type: 'application/pdf' }), kind: 'pdf' }],
-      MISTRAL_OPTS,
-    );
-    const body = JSON.parse(String(spy.mock.calls[0][1]?.body));
-    const part = body.messages[0].content[1];
-    expect(part.type).toBe('document_url');
-    expect(part.document_url).toMatch(/^data:application\/pdf;base64,/);
-  });
-
-  it('sends every photo in one Mistral request and caps input at four', async () => {
-    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      mistralReply({
-        merchant: 'Multi Page Co',
-        date: '2026-08-21',
-        total: '120.00',
-        kind: 'expense',
-        category: 'Equipment',
-        items: ['Timber', 'Screws', 'Delivery'],
-        note: 'Invoice 42 · EFTPOS',
-      }),
-    );
-    const files = Array.from({ length: 6 }, (_, i) => ({
-      blob: new Blob([String(i)], { type: 'image/webp' }),
-      kind: 'webp' as const,
-    }));
-
-    await expect(extractReceipt(files, MISTRAL_OPTS)).resolves.toEqual({
-      merchant: 'Multi Page Co',
-      issuer: 'Multi Page Co',
-      date: '2026-08-21',
-      totalCents: 12000,
-      kind: 'expense',
-      category: 'Equipment',
-      items: ['Timber', 'Screws', 'Delivery'],
-      note: 'Invoice 42 · EFTPOS',
-    });
-    // 一次请求带上全部页面：模型自己跨页合并，不再需要客户端顺序请求。
-    expect(spy).toHaveBeenCalledTimes(1);
-    const content = JSON.parse(String(spy.mock.calls[0][1]?.body)).messages[0].content;
-    expect(content.filter((c: { type: string }) => c.type === 'image_url')).toHaveLength(4);
   });
 
   it('caps items list, drops junk entries and truncates notes', async () => {
@@ -167,8 +94,8 @@ describe('extractReceipt', () => {
   it('asks for notes in the app language', async () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(mistralReply({ merchant: '中文商店' }));
-    await extractReceipt([file], { ...MISTRAL_OPTS, locale: 'zh' });
+      .mockResolvedValue(chatReply({ merchant: '中文商店' }));
+    await extractReceipt([file], { ...CHAT_OPTS, locale: 'zh' });
     expect(String(spy.mock.calls[0][1]?.body)).toContain('Chinese');
   });
 
@@ -176,7 +103,7 @@ describe('extractReceipt', () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(geminiReply({ merchant: 'Test Store' }));
-    await extractReceipt([file], { ...GEMINI_OPTS, apiKey: 'secret-key' });
+    await extractReceipt([file], { ...GEMINI_OPTS, geminiKey: 'secret-key' });
     const [url, init] = spy.mock.calls[0];
     expect(String(url)).toContain('generativelanguage.googleapis.com');
     expect(String(url)).not.toContain('secret-key');
@@ -220,7 +147,7 @@ describe('extractReceipt', () => {
         headers: { 'Retry-After': '0' },
       }),
     );
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+    await expect(extractReceipt([file], GEMINI_OPTS)).rejects.toMatchObject({
       name: 'ExtractError',
       reason: 'rate_limit',
       status: 429,
@@ -230,7 +157,7 @@ describe('extractReceipt', () => {
   });
 
   it('carries the provider error detail on 429 so the real cause is diagnosable', async () => {
-    // 实测的 Mistral 429 响应体；限流头在浏览器里被 CORS 挡住，body 是唯一能读到的线索。
+    // 实测的一家旧提供商的 429 响应体（顶层 message/code）；限流头在浏览器里常被 CORS 挡住，body 是唯一线索。
     const body = JSON.stringify({
       object: 'error',
       message: 'Rate limit exceeded',
@@ -242,7 +169,7 @@ describe('extractReceipt', () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
       new Response(body, { status: 429, headers: { 'Retry-After': '0' } }),
     );
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+    await expect(extractReceipt([file], CHAT_OPTS)).rejects.toMatchObject({
       reason: 'rate_limit',
       status: 429,
       detail: 'Rate limit exceeded (1300)',
@@ -262,8 +189,8 @@ describe('extractReceipt', () => {
     });
   });
 
-  it('maps a lapsed Mistral subscription (402) to billing, not network, and does not retry', async () => {
-    // 实测线上报错原话：账号没有有效订阅时 Mistral 返回这个，以前落进兜底被说成"网络失败"。
+  it('maps a lapsed subscription (402) to billing, not network, and does not retry', async () => {
+    // 实测线上报错原话（2026-11-28 一家旧提供商）：以前落进兜底被说成"网络失败"。
     const body = JSON.stringify({
       object: 'error',
       message: 'You need a subscription to access this API.',
@@ -274,7 +201,7 @@ describe('extractReceipt', () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(new Response(body, { status: 402 }));
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+    await expect(extractReceipt([file], CHAT_OPTS)).rejects.toMatchObject({
       reason: 'billing',
       status: 402,
       detail: 'You need a subscription to access this API. (2314)',
@@ -289,7 +216,7 @@ describe('extractReceipt', () => {
         { status: 403 },
       ),
     );
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+    await expect(extractReceipt([file], CHAT_OPTS)).rejects.toMatchObject({
       reason: 'billing',
       status: 403,
     });
@@ -299,7 +226,7 @@ describe('extractReceipt', () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(new Response('{}', { status: 401 }));
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+    await expect(extractReceipt([file], CHAT_OPTS)).rejects.toMatchObject({
       reason: 'auth',
       status: 401,
     });
@@ -321,7 +248,7 @@ describe('extractReceipt', () => {
 
   it('maps malformed/oversized input responses to request instead of auth', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{}', { status: 422 }));
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({
+    await expect(extractReceipt([file], CHAT_OPTS)).rejects.toMatchObject({
       reason: 'request',
       status: 422,
     });
@@ -336,9 +263,9 @@ describe('extractReceipt', () => {
     await expect(extractReceipt([file], GEMINI_OPTS)).rejects.toMatchObject({ reason: 'empty' });
   });
 
-  it('does not treat Mistral defaulting kind=expense as a successful extraction', async () => {
+  it('does not treat a default kind=expense alone as a successful extraction', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      mistralReply({
+      chatReply({
         merchant: null,
         date: null,
         total: null,
@@ -348,7 +275,7 @@ describe('extractReceipt', () => {
         note: null,
       }),
     );
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({ reason: 'empty' });
+    await expect(extractReceipt([file], CHAT_OPTS)).rejects.toMatchObject({ reason: 'empty' });
   });
 
   it('surfaces malformed provider JSON as parse', async () => {
@@ -357,12 +284,12 @@ describe('extractReceipt', () => {
         status: 200,
       }),
     );
-    await expect(extractReceipt([file], MISTRAL_OPTS)).rejects.toMatchObject({ reason: 'parse' });
+    await expect(extractReceipt([file], CHAT_OPTS)).rejects.toMatchObject({ reason: 'parse' });
   });
 
   it('records the client, not your own company, as the merchant of an invoice you issued', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      mistralReply({
+      chatReply({
         merchant: 'FASTBOLT LIMITED',
         billTo: 'CLYMA DEVELOPMENT LIMITED',
         total: '41400.00',
@@ -371,7 +298,7 @@ describe('extractReceipt', () => {
         category: 'Sales',
       }),
     );
-    const r = await extractReceipt([file], MISTRAL_OPTS);
+    const r = await extractReceipt([file], CHAT_OPTS);
     expect(r).toMatchObject({
       merchant: 'CLYMA DEVELOPMENT LIMITED',
       issuer: 'FASTBOLT LIMITED',
@@ -384,18 +311,16 @@ describe('extractReceipt', () => {
 
   it('keeps the issuer as the merchant of an expense even when you are the Bill To', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      mistralReply({ merchant: 'AA Insurance', billTo: 'Fastbolt Limited', total: '1751.20' }),
+      chatReply({ merchant: 'AA Insurance', billTo: 'Fastbolt Limited', total: '1751.20' }),
     );
-    const r = await extractReceipt([file], MISTRAL_OPTS);
+    const r = await extractReceipt([file], CHAT_OPTS);
     expect(r.merchant).toBe('AA Insurance');
   });
 
   it('uses the printed GST for no-GST and mixed invoices, and ignores impossible values', async () => {
     const run = async (total: string, gst: string | null) => {
-      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-        mistralReply({ merchant: 'X', total, gst }),
-      );
-      return (await extractReceipt([file], MISTRAL_OPTS)).gstCents;
+      vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(chatReply({ merchant: 'X', total, gst }));
+      return (await extractReceipt([file], CHAT_OPTS)).gstCents;
     };
     expect(await run('150.00', '0.00')).toBe(0); // 卖方没注册 GST
     expect(await run('70257.02', '9091.30')).toBe(909130); // 车辆注册费不含 GST
@@ -406,8 +331,8 @@ describe('extractReceipt', () => {
   });
 
   it('offers the standard bilingual category names when the list has no good match', async () => {
-    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mistralReply({ merchant: 'X' }));
-    await extractReceipt([file], MISTRAL_OPTS);
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(chatReply({ merchant: 'X' }));
+    await extractReceipt([file], CHAT_OPTS);
     const prompt = String(spy.mock.calls[0][1]?.body);
     expect(prompt).toContain('Repairs');
     expect(prompt).toContain('Accounting Fees');
@@ -418,9 +343,9 @@ describe('extractReceipt', () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(
-        mistralReply({ merchant: 'Archifors', kind: 'expense', category: 'Services' }),
+        chatReply({ merchant: 'Archifors', kind: 'expense', category: 'Services' }),
       );
-    const r = await extractReceipt([file], MISTRAL_OPTS);
+    const r = await extractReceipt([file], CHAT_OPTS);
     expect(r.category).toBeUndefined();
     expect(r.newCategory).toBeUndefined();
     const prompt = String(spy.mock.calls[0][1]?.body);
@@ -435,7 +360,7 @@ describe('extractReceipt', () => {
 
   it('joins item lines the model split apart and drops bare product codes', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      mistralReply({
+      chatReply({
         merchant: 'X',
         items: [
           'SPARK PLUG C132',
@@ -449,7 +374,7 @@ describe('extractReceipt', () => {
         note: 'Invoice No CO15326290 \n· Credit Card',
       }),
     );
-    const r = await extractReceipt([file], MISTRAL_OPTS);
+    const r = await extractReceipt([file], CHAT_OPTS);
     expect(r.items).toEqual(['SPARK PLUG C132 ×1', 'LG M/WAVE ×1', 'CARE PLAN ×1', 'Bolt ×2']);
     expect(r.note).toBe('Invoice No CO15326290 · Credit Card');
   });
@@ -457,8 +382,8 @@ describe('extractReceipt', () => {
   it('an EFTPOS slip has no items: the transaction type is not an item', async () => {
     const spy = vi
       .spyOn(globalThis, 'fetch')
-      .mockResolvedValue(mistralReply({ merchant: 'Barbeque Supreme', items: ['Purchase ×1'] }));
-    const r = await extractReceipt([file], MISTRAL_OPTS);
+      .mockResolvedValue(chatReply({ merchant: 'Barbeque Supreme', items: ['Purchase ×1'] }));
+    const r = await extractReceipt([file], CHAT_OPTS);
     expect(r.items).toBeUndefined();
     const prompt = String(spy.mock.calls[0][1]?.body);
     expect(prompt).toContain('Government Fees');
@@ -477,7 +402,7 @@ describe('extractReceipt', () => {
 
   it('reads the printed date day-first (NZ) even when the model swapped day and month', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      mistralReply({
+      chatReply({
         merchant: 'Countdown',
         date: '2026-05-10',
         dateText: '05/10/2026',
@@ -488,7 +413,7 @@ describe('extractReceipt', () => {
         note: null,
       }),
     );
-    const r = await extractReceipt([file], MISTRAL_OPTS);
+    const r = await extractReceipt([file], CHAT_OPTS);
     expect(r.date).toBe('2026-10-05');
   });
 
@@ -531,10 +456,10 @@ describe('extractReceipt', () => {
   });
 
   it('tells the model NZ dates are day-first and asks for the printed date text', async () => {
-    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(mistralReply({ merchant: 'X' }));
-    await extractReceipt([file], MISTRAL_OPTS);
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(chatReply({ merchant: 'X' }));
+    await extractReceipt([file], CHAT_OPTS);
     const body = JSON.parse(String(spy.mock.calls[0][1]!.body));
-    expect(body.messages[0].content[0].text).toMatch(/DD\/MM\/YYYY/);
+    expect(body.messages[0].content).toMatch(/DD\/MM\/YYYY/);
     const schema = body.response_format.json_schema.schema;
     expect(schema.properties.dateText).toBeDefined();
     expect(schema.required).toContain('dateText');
@@ -577,7 +502,7 @@ describe('extractReceipt', () => {
 
   it('rejects an empty file list before calling a provider', async () => {
     const spy = vi.spyOn(globalThis, 'fetch');
-    await expect(extractReceipt([], MISTRAL_OPTS)).rejects.toMatchObject({ reason: 'request' });
+    await expect(extractReceipt([], CHAT_OPTS)).rejects.toMatchObject({ reason: 'request' });
     expect(spy).not.toHaveBeenCalled();
   });
 });

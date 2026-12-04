@@ -3,12 +3,11 @@ import { DEFAULT_CONFIG, type Receipt } from '../data/types';
 import {
   addCategoryToConfig,
   adoptUsedCategories,
-  getAiKey,
-  getAiProvider,
   getConfig,
-  setAiKey,
-  setAiProvider,
+  getGeminiKey,
+  removeLegacyAiSettings,
   setConfig,
+  setGeminiKey,
 } from './settings';
 
 const mem = new Map<string, string>();
@@ -87,37 +86,22 @@ describe('category config', () => {
   });
 });
 
-describe('AI provider choice', () => {
-  it('defaults new users to the gateway', () => {
-    expect(getAiProvider()).toBe('gateway');
+describe('AI settings', () => {
+  it('keeps the Gemini backup key under its old name, trimmed, and clears it when empty', () => {
+    mem.set('rh.gemini', 'saved-before');
+    expect(getGeminiKey()).toBe('saved-before');
+    setGeminiKey(' g-key ');
+    expect(mem.get('rh.gemini')).toBe('g-key');
+    setGeminiKey('  ');
+    expect(getGeminiKey()).toBeNull();
   });
 
-  it('keeps users who only ever saved a Mistral or Gemini key on that provider', () => {
+  it('removes the pasted gateway token, Mistral key and provider switch, but not Gemini', () => {
+    mem.set('rh.ai.provider', 'mistral');
+    mem.set('rh.gateway', 'old-app-token');
+    mem.set('rh.mistral', 'm');
     mem.set('rh.gemini', 'g');
-    expect(getAiProvider()).toBe('gemini');
-    mem.set('rh.mistral', 'm');
-    expect(getAiProvider()).toBe('mistral');
-  });
-
-  it('prefers a saved gateway token over old keys when nothing was chosen', () => {
-    mem.set('rh.mistral', 'm');
-    mem.set('rh.gateway', 't');
-    expect(getAiProvider()).toBe('gateway');
-  });
-
-  it('an explicit choice wins, so the old provider can be switched back on', () => {
-    setAiKey('gateway', 'token ');
-    setAiKey('mistral', 'm');
-    setAiProvider('mistral');
-    expect(getAiProvider()).toBe('mistral');
-    expect(getAiKey()).toBe('m');
-    expect(getAiKey('gateway')).toBe('token');
-    setAiProvider('gateway');
-    expect(getAiKey()).toBe('token');
-  });
-
-  it('ignores an unknown saved provider', () => {
-    mem.set('rh.ai.provider', 'openai');
-    expect(getAiProvider()).toBe('gateway');
+    removeLegacyAiSettings();
+    expect([...mem.keys()]).toEqual(['rh.gemini']);
   });
 });

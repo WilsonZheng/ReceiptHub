@@ -6,6 +6,7 @@ import { test } from '@playwright/test';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { evalTarget } from './eval-ai-target';
 import { DEFAULT_CONFIG, type Receipt } from '../src/data/types';
 import { buildHints } from '../src/lib/aiHints';
 import { knownMerchantSpelling, lastCategoryFor } from '../src/lib/merchants';
@@ -48,7 +49,7 @@ type Result =
 
 const ROOT = resolve(import.meta.dirname, '..');
 const DATA = resolve(ROOT, process.env.RH_DATA_DIR ?? '../ReceiptHub-data');
-const PROVIDER = process.env.EVAL_PROVIDER ?? 'gateway';
+const TARGET = evalTarget();
 const CONCURRENCY = Number(process.env.EVAL_CONCURRENCY ?? 2);
 // The app token allows 20 requests a minute; stay under it so the run measures extraction.
 const MIN_GAP_MS = 60_000 / Number(process.env.EVAL_PER_MINUTE ?? 18);
@@ -58,19 +59,6 @@ const OWN_NAMES = (process.env.EVAL_OWN_NAMES ?? '')
   .map((x) => x.trim())
   .filter(Boolean);
 const MIME = { jpeg: 'image/jpeg', webp: 'image/webp', pdf: 'application/pdf' } as const;
-
-function readToken(): string {
-  if (process.env.RH_GATEWAY_TOKEN) return process.env.RH_GATEWAY_TOKEN;
-  const file = join(ROOT, '.env.local');
-  const line = existsSync(file)
-    ? readFileSync(file, 'utf8')
-        .split('\n')
-        .find((l) => l.startsWith('RH_GATEWAY_TOKEN='))
-    : undefined;
-  const value = line?.slice('RH_GATEWAY_TOKEN='.length).trim();
-  if (!value) throw new Error('RH_GATEWAY_TOKEN is not set (env or .env.local)');
-  return value;
-}
 
 function loadRecords(): Rec[] {
   const recs: Rec[] = [];
@@ -137,7 +125,6 @@ function quantile(xs: number[], q: number): number {
 test('AI extraction against real receipts', async ({ page }) => {
   const all = loadRecords();
   const recs = pick(all);
-  const apiKey = PROVIDER === 'gateway' ? readToken() : (process.env.EVAL_KEY ?? '');
   const cats = { company: categoriesFor(all, 'company'), personal: categoriesFor(all, 'personal') };
   await page.goto('./');
   // Vite may reload the page once while it pre-bundles dependencies; wait until the module loads.
@@ -213,8 +200,7 @@ test('AI extraction against real receipts', async ({ page }) => {
           files,
           modulePath: '/ReceiptHub/src/lib/extract.ts',
           opts: {
-            apiKey,
-            provider: PROVIDER,
+            ...TARGET.opts,
             categories: cats[rec.space],
             locale: 'zh',
             hints: buildHints(historyWithout(rec), rec.space, OWN_NAMES),
@@ -280,7 +266,7 @@ test('AI extraction against real receipts', async ({ page }) => {
   const pdfs = results.filter((x) => x.rec.photos.some((p) => p.kind === 'pdf'));
 
   const summary = {
-    provider: PROVIDER,
+    provider: TARGET.label,
     receipts: results.length,
     pdfReceipts: pdfs.length,
     succeeded: ok.length,

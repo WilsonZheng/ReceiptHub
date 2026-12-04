@@ -15,11 +15,11 @@ Two usage contexts, both first-class:
 
 ## Product Purpose
 
-Capture invoices and receipts (camera / photo library / PDF / drag-drop / paste), have a **configurable AI provider** (own AI gateway by default, Mistral and Gemini retained as backups) extract the merchant, date, amount, income-vs-expense, category, line items, and notes, then store everything **local-first** (IndexedDB, offline-capable, zero-latency search) and sync to a **private GitHub repo** as the backend.
+Capture invoices and receipts (camera / photo library / PDF / drag-drop / paste), have **AI** (the owner's own AI gateway, no setup on a signed-in device, Gemini as an optional automatic backup) extract the merchant, date, amount, income-vs-expense, category, line items, and notes, then store everything **local-first** (IndexedDB, offline-capable, zero-latency search) and sync to a **private GitHub repo** as the backend.
 
 It computes **New Zealand GST** automatically (GST-inclusive price × 3/23, to the cent, manual override allowed), reconciles **output GST − input GST** into the net amount owed to IRD, and exports **CSV** (with line items) for filing.
 
-Success: the owner trusts that every dollar and every GST cent is captured correctly across devices and never silently lost; capturing a receipt takes seconds; and tax time is a clean export rather than a reconstruction. It runs at **$0/month with no backend** and must keep working offline.
+Success: the owner trusts that every dollar and every GST cent is captured correctly across devices and never silently lost; capturing a receipt takes seconds; and tax time is a clean export rather than a reconstruction. It runs at **$0/month**, with one small AI proxy as its only server-side piece, and must keep working offline.
 
 ## Brand Personality
 

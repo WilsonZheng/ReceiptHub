@@ -13,43 +13,24 @@ import type { GstFrequency } from './periods';
 const PAT_KEY = 'rh.pat';
 const CONFIG_KEY = 'rh.config';
 const ADOPTED_KEY = 'rh.cat.adopted'; // 已从记录里收过的分类：用户删掉后不再自动加回
-const AI_PROVIDER_KEY = 'rh.ai.provider';
-const AI_KEYS = {
-  gateway: 'rh.gateway', // per-app token for Wilson's own AI gateway
-  mistral: 'rh.mistral',
-  gemini: 'rh.gemini', // 保留旧 key 名，现有 Gemini 用户无需迁移
-} as const;
+// Gemini key (optional backup for AI fill). The old key name stays, so saved keys keep working.
+const GEMINI_KEY = 'rh.gemini';
+// Settings from before AI fill went through the proxy: the provider switch, the pasted gateway
+// app token and the Mistral key. Nothing reads them any more; they are removed on start.
+const LEGACY_AI_KEYS = ['rh.ai.provider', 'rh.gateway', 'rh.mistral'] as const;
 export const DATA_REPO = 'WilsonZheng/ReceiptHub-data';
 
-export type AiProvider = keyof typeof AI_KEYS;
-
-export const AI_PROVIDERS: readonly AiProvider[] = ['gateway', 'mistral', 'gemini'];
-
-/**
- * 新用户默认走自己的 AI 网关；没有 provider 标记、但以前只存过 Mistral / Gemini key 的旧用户
- * 继续用原来那家（Mistral 优先，与旧版默认一致）。
- */
-export function getAiProvider(): AiProvider {
-  const saved = localStorage.getItem(AI_PROVIDER_KEY);
-  if (AI_PROVIDERS.includes(saved as AiProvider)) return saved as AiProvider;
-  if (localStorage.getItem(AI_KEYS.gateway)) return 'gateway';
-  if (localStorage.getItem(AI_KEYS.mistral)) return 'mistral';
-  if (localStorage.getItem(AI_KEYS.gemini)) return 'gemini';
-  return 'gateway';
-}
-
-export function setAiProvider(provider: AiProvider): void {
-  localStorage.setItem(AI_PROVIDER_KEY, provider);
-}
-
-// API key 是可选功能，每个提供商独立保存；不配当前提供商则 AI 提取按钮不出现。
-export const getAiKey = (provider: AiProvider = getAiProvider()): string | null =>
-  localStorage.getItem(AI_KEYS[provider]);
-export const setAiKey = (provider: AiProvider, key: string): void => {
+export const getGeminiKey = (): string | null => localStorage.getItem(GEMINI_KEY);
+export const setGeminiKey = (key: string): void => {
   const v = key.trim();
-  if (v) localStorage.setItem(AI_KEYS[provider], v);
-  else localStorage.removeItem(AI_KEYS[provider]);
+  if (v) localStorage.setItem(GEMINI_KEY, v);
+  else localStorage.removeItem(GEMINI_KEY);
 };
+
+/** Drops the pasted gateway token and Mistral key left by older versions. */
+export function removeLegacyAiSettings(): void {
+  for (const key of LEGACY_AI_KEYS) localStorage.removeItem(key);
+}
 
 // UI 上对外只称 "Password"，实际值是 fine-grained PAT——锁屏不泄露认证机制
 export const getPat = (): string | null => localStorage.getItem(PAT_KEY);

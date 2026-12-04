@@ -1,12 +1,13 @@
-// 三家都由浏览器直连（App 没有后端），key/token 只放请求头且不进 URL：
-// - gateway：Wilson 自己的 OpenAI 兼容网关（ChatGPT 订阅），per-app token，默认提供商
-// - mistral / gemini：旧提供商，保留作网关挂掉时的备用，在设置里切换
+// AI fill has two providers; credentials only go in request headers, never in the URL:
+// - gateway (primary): Wilson's own OpenAI-compatible gateway (ChatGPT subscription). The app
+//   calls it through the ReceiptHub AI proxy (ai-proxy/), signing in with the device's data-repo
+//   token; the proxy holds the gateway app token, which never reaches the browser.
+// - gemini (backup): used automatically when the gateway fails and a Gemini key is saved.
 // 服务端响应始终视为不可信数据；统一在本文件完成校验和归一化。
 import { toBase64 } from '../sync/github';
 import { rasterizePdf } from './pdfRaster';
 import type { Locale } from './i18n';
 import type { Kind, PhotoKind } from '../data/types';
-import type { AiProvider } from './settings';
 import { gstFromTotalCents } from './money';
 import { isIncomeOnlyCategory, knownCategoryNames } from './categories';
 import { localToday } from './dates';
@@ -14,25 +15,22 @@ import type { ExtractHints } from './aiHints';
 
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
-// 免费订阅层不含任何 OCR 模型：`/v1/ocr` 下每个 mistral-ocr-* 的
-// `x-ratelimit-limit-req-minute` 都是 0，请求一律 429。带视觉能力的 ministral 系列可用。
-// 钉死版本号，避免 `latest` 漂移到这一层用不了的模型上。
-const MISTRAL_MODEL = 'ministral-14b-2512';
-const MISTRAL_ENDPOINT = 'https://api.mistral.ai/v1/chat/completions';
-// 网关：OpenAI 兼容的 /v1/chat/completions，背后是 codex app-server。plain 模式下 system 消息就是指令。
-// 地址可在构建时用 VITE_AI_GATEWAY_URL 覆盖（网关搬家时不用改代码）。
-export const GATEWAY_BASE_URL = (
-  (import.meta.env.VITE_AI_GATEWAY_URL as string | undefined) ||
-  'https://158-178-140-162.sslip.io/v1'
-).replace(/\/+$/, '');
-// 钉死模型（同 Mistral 的理由：默认值漂移会悄悄改变识别质量）。选型依据见 CLAUDE.md「AI 提取」。
+export type AiProvider = 'gateway' | 'gemini';
+
+// The proxy speaks the gateway's OpenAI-compatible /chat/completions (codex app-server behind it;
+// in plain mode the system message is the whole instruction). Override at build time with
+// VITE_AI_PROXY_URL if the proxy moves.
+export const AI_PROXY_URL =
+  (import.meta.env.VITE_AI_PROXY_URL as string | undefined) ||
+  'https://receipthub-ai.vercel.app/api/ai';
+// Vercel refuses function request bodies over 4.5 MB; leave room for the JSON wrapper.
+export const AI_PROXY_MAX_BODY_CHARS = 4_400_000;
+// 钉死模型：默认值漂移会悄悄改变识别质量。选型依据见 CLAUDE.md「AI 提取」。
 // gpt-6.1-terra：真实票据上和 gpt-6.2-sol 一样准（同 12 张金额/日期/收支全对），
 // 但 p50 4.5 秒对 7.4 秒、最慢 5.8 秒对 11.4 秒。构建时可用 VITE_AI_GATEWAY_MODEL 换模型。
 export const GATEWAY_MODEL =
   (import.meta.env.VITE_AI_GATEWAY_MODEL as string | undefined) || 'gpt-6.1-terra';
 export const GATEWAY_REASONING_EFFORT = 'low';
-// 网关的 app token 请求体上限约 10 MB；留余量给 JSON 外壳。
-const GATEWAY_MAX_BODY_CHARS = 9_500_000;
 
 interface RequestPolicy {
   attempts: number;
@@ -47,7 +45,7 @@ const RETRY_DELAYS_MS = [0, 1_000, 2_500];
 // Retry-After 比这长（网关的日额度用完会给几小时）就不等了，直接报限流。
 const MAX_RETRY_WAIT_MS = 10_000;
 const MAX_FILES = 4;
-// 客户端兜底上限；两家的服务端上限都没文档化，真超了会由 ExtractError.detail 带回原话。
+// Gemini 的客户端兜底上限；服务端上限没文档化，真超了会由 ExtractError.detail 带回原话。
 const MAX_REQUEST_BODY_CHARS = 18_500_000;
 
 export type ExtractReason =
@@ -97,9 +95,23 @@ export interface ExtractMeta {
   totalTokens?: number;
 }
 
+/** Where gateway requests go: the proxy (app) or the gateway itself (eval scripts). */
+export interface GatewayTarget {
+  /** Full chat-completions URL. */
+  url: string;
+  /** Proxy: the device's data-repo token. Gateway: the app token. */
+  token: string;
+  /** Largest request body the target accepts, in characters. */
+  maxBodyChars: number;
+}
+
 interface ExtractOpts {
-  apiKey: string;
-  provider: AiProvider;
+  /** Primary provider. */
+  gateway?: GatewayTarget;
+  /** Backup: tried automatically when the gateway is missing or fails. */
+  geminiKey?: string;
+  /** Called with the gateway's error just before falling back to Gemini. */
+  onFallback?: (error: ExtractError) => void;
   categories: Record<Kind, string[]>;
   locale: Locale;
   /** The user's own names, past clients and merchant spellings (see aiHints.ts). */
@@ -139,7 +151,7 @@ const GEMINI_RESPONSE_SCHEMA = {
   },
 };
 
-// OpenAI 风格的 strict JSON schema（Mistral 和网关共用）：每个字段都 required，未知给 null。
+// OpenAI 风格的 strict JSON schema（网关用）：每个字段都 required，未知给 null。
 const STRICT_RESPONSE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
@@ -366,7 +378,7 @@ async function postJson(
   throw new ExtractError('network');
 }
 
-// Mistral 用顶层 `message`/`code`，Gemini 和网关（OpenAI 形状）用嵌套 `error.message`；都提取成一句话。
+// 有的服务用顶层 `message`/`code`，Gemini 和网关（OpenAI 形状）用嵌套 `error.message`；都提取成一句话。
 function errorDetail(text: string): string | undefined {
   const raw = text.trim();
   if (!raw) return undefined;
@@ -399,9 +411,8 @@ async function throwForStatus(res: Response): Promise<void> {
     .text()
     .catch(() => '');
   const detail = errorDetail(raw);
-  // 账号没有有效订阅/付费计划：Mistral 给 402 `You need a subscription to access this API. (2314)`，
-  // 层级不含该模型时给 403 `...not available in your subscription tier`。key 本身没错、网络也没错，
-  // 以前落进兜底被说成"网络仍然失败"，用户只会去查网络。
+  // 账号没有有效订阅/付费计划（402，或响应体说 subscription/billing）：key 本身没错、网络也没错，
+  // 以前落进兜底被说成"网络仍然失败"，用户只会去查网络（2026-11-28 一家旧提供商的订阅失效时）。
   // 429 永远是「到上限了」，不是「没有付费计划」：网关的订阅限额原话里也有 subscription 一词
   // （"The ChatGPT subscription behind this gateway has reached its usage limit…"），先归限流。
   if (res.status === 429) throw new ExtractError('rate_limit', res.status, detail);
@@ -588,6 +599,7 @@ function hasExtraction(out: Extraction): boolean {
 
 async function extractGemini(
   files: { blob: Blob; kind: PhotoKind }[],
+  apiKey: string,
   opts: ExtractOpts,
 ): Promise<Extraction> {
   const inlineParts = await Promise.all(
@@ -619,7 +631,7 @@ async function extractGemini(
   const started = Date.now();
   const { res, attempts } = await postJson(
     GEMINI_ENDPOINT,
-    { 'x-goog-api-key': opts.apiKey },
+    { 'x-goog-api-key': apiKey },
     body,
     DIRECT_POLICY,
   );
@@ -657,71 +669,12 @@ async function extractGemini(
   return out;
 }
 
-async function extractMistral(
-  files: { blob: Blob; kind: PhotoKind }[],
-  opts: ExtractOpts,
-): Promise<Extraction> {
-  // 全部页面放进同一个请求：模型自己跨页合并（商家/日期取首页、总额取末页），
-  // 比过去按文件顺序请求再在客户端合并更准，也少占限额。
-  const attachments = await Promise.all(
-    files.map(async (f) => {
-      const mime = f.kind === 'pdf' ? 'application/pdf' : f.blob.type || 'image/webp';
-      const dataUrl = `data:${mime};base64,${await toBase64(f.blob)}`;
-      return f.kind === 'pdf'
-        ? { type: 'document_url', document_url: dataUrl }
-        : { type: 'image_url', image_url: dataUrl };
-    }),
-  );
-
-  const body = JSON.stringify({
-    model: MISTRAL_MODEL,
-    temperature: 0,
-    messages: [
-      {
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: buildPrompt(opts.categories, opts.locale, 'mistral', opts.hints, opts.today),
-          },
-          ...attachments,
-        ],
-      },
-    ],
-    response_format: {
-      type: 'json_schema',
-      json_schema: {
-        name: 'receipt_extraction',
-        description: 'Structured fields from a New Zealand receipt or invoice',
-        schema: strictSchema(opts.categories),
-        strict: true,
-      },
-    },
-  });
-
-  if (body.length > MAX_REQUEST_BODY_CHARS) throw new ExtractError('request');
-  const started = Date.now();
-  const { res, attempts } = await postJson(
-    MISTRAL_ENDPOINT,
-    { Authorization: `Bearer ${opts.apiKey}` },
-    body,
-    DIRECT_POLICY,
-  );
-  return readChatCompletion(res, opts, (usage) => ({
-    provider: 'mistral',
-    model: MISTRAL_MODEL,
-    ms: Date.now() - started,
-    attempts,
-    ...usage,
-  }));
-}
-
 interface ChatCompletion {
   choices?: { message?: { content?: string | null; refusal?: string | null } }[];
   usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
 }
 
-/** OpenAI 形状的回复（Mistral、网关）→ 校验后的 Extraction，顺便报告用量 */
+/** OpenAI 形状的回复（网关）→ 校验后的 Extraction，顺便报告用量 */
 async function readChatCompletion(
   res: Response,
   opts: ExtractOpts,
@@ -785,6 +738,7 @@ async function gatewayAttachments(
 
 async function extractGateway(
   files: { blob: Blob; kind: PhotoKind }[],
+  target: GatewayTarget,
   opts: ExtractOpts,
 ): Promise<Extraction> {
   const { images, pdfText } = await gatewayAttachments(files);
@@ -822,11 +776,11 @@ async function extractGateway(
       },
     },
   });
-  if (body.length > GATEWAY_MAX_BODY_CHARS) throw new ExtractError('request', 413);
+  if (body.length > target.maxBodyChars) throw new ExtractError('request', 413);
   const started = Date.now();
   const { res, attempts } = await postJson(
-    `${GATEWAY_BASE_URL}/chat/completions`,
-    { Authorization: `Bearer ${opts.apiKey}` },
+    target.url,
+    { Authorization: `Bearer ${target.token}` },
     body,
     GATEWAY_POLICY,
   );
@@ -839,12 +793,36 @@ async function extractGateway(
   }));
 }
 
+/**
+ * Gateway first; if it fails for any reason and a Gemini key is saved, Gemini reads the same
+ * files. When the backup fails too, the gateway's error is what the user sees (it is the
+ * provider they expect), with Gemini's reason added to its detail.
+ */
 export async function extractReceipt(
   inputFiles: { blob: Blob; kind: PhotoKind }[],
   opts: ExtractOpts,
 ): Promise<Extraction> {
   const files = inputFiles.slice(0, MAX_FILES);
-  if (!files.length || !opts.apiKey.trim()) throw new ExtractError('request');
-  if (opts.provider === 'gateway') return extractGateway(files, opts);
-  return opts.provider === 'mistral' ? extractMistral(files, opts) : extractGemini(files, opts);
+  const gateway = opts.gateway?.token.trim() ? opts.gateway : undefined;
+  const geminiKey = opts.geminiKey?.trim();
+  if (!files.length || (!gateway && !geminiKey)) throw new ExtractError('request');
+  if (!gateway) return extractGemini(files, geminiKey!, opts);
+  try {
+    return await extractGateway(files, gateway, opts);
+  } catch (error) {
+    if (!geminiKey || !(error instanceof ExtractError)) throw error;
+    opts.onFallback?.(error);
+    try {
+      return await extractGemini(files, geminiKey, opts);
+    } catch (backup) {
+      const why =
+        backup instanceof ExtractError
+          ? (backup.detail ?? backup.reason)
+          : backup instanceof Error
+            ? backup.message
+            : 'failed';
+      error.detail = [error.detail, `Gemini backup: ${why}`].filter(Boolean).join(' · ');
+      throw error;
+    }
+  }
 }

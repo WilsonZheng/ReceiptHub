@@ -17,7 +17,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx tsc --noEmit
-      - run: npx prettier --check src e2e scripts
+      - run: npx prettier --check src e2e scripts ai-proxy
       - run: npx vitest run
       - run: npx vite build # playwright 的 preview 服务器需要 dist/，必须先 build
       - run: npx playwright install chromium --with-deps

@@ -15,5 +15,5 @@
     "noEmit": true,
     "types": ["vite/client", "node", "vite-plugin-pwa/react"]
   },
-  "include": ["src", "e2e", "scripts/**/*.ts", "vite.config.ts", "playwright.config.ts"]
+  "include": ["src", "e2e", "ai-proxy", "scripts/**/*.ts", "vite.config.ts", "playwright.config.ts"]
 }
