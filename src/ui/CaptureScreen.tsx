@@ -14,6 +14,7 @@ import {
   getAiKey,
   getAiProvider,
   getConfig,
+  type AiProvider,
 } from '../lib/settings';
 import { AddChip } from './components/AddChip';
 import { useLocale, useT } from '../lib/i18n';
@@ -28,6 +29,12 @@ import { showToast } from '../lib/toast';
 import { PhotoViewer } from './components/PhotoViewer';
 import { fill } from './taxAgenda';
 import type { Kind, Receipt, Space } from '../data/types';
+
+// 品牌名不翻译；网关的名字走 i18n
+const AI_PROVIDER_LABEL: Partial<Record<AiProvider, string>> = {
+  mistral: 'Mistral',
+  gemini: 'Gemini',
+};
 
 export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () => void }) {
   const cameraRef = useRef<HTMLInputElement>(null);
@@ -297,6 +304,8 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
         setError(t('aiErrBilling') + detail);
       else if (e instanceof ExtractError && e.reason === 'rate_limit')
         setError(t('aiErrRate') + detail);
+      else if (e instanceof ExtractError && e.reason === 'unavailable')
+        setError(t('aiErrUnavailable') + detail);
       else if (e instanceof ExtractError && e.reason === 'network')
         setError(t('aiErrNetwork') + detail);
       else if (e instanceof ExtractError && e.reason === 'request')
@@ -458,7 +467,7 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
             <Sparkles className="icon" aria-hidden="true" />
             {extracting
               ? t('aiExtracting')
-              : `${t('aiExtract')} · ${aiProvider === 'mistral' ? 'Mistral' : 'Gemini'}`}
+              : `${t('aiExtract')} · ${AI_PROVIDER_LABEL[aiProvider] ?? t('aiGatewayName')}`}
           </button>
         )}
 

@@ -15,7 +15,7 @@ Two usage contexts, both first-class:
 
 ## Product Purpose
 
-Capture invoices and receipts (camera / photo library / PDF / drag-drop / paste), have a **configurable AI provider** (Mistral OCR recommended, Gemini retained) extract the merchant, date, amount, income-vs-expense, category, line items, and notes, then store everything **local-first** (IndexedDB, offline-capable, zero-latency search) and sync to a **private GitHub repo** as the backend.
+Capture invoices and receipts (camera / photo library / PDF / drag-drop / paste), have a **configurable AI provider** (own AI gateway by default, Mistral and Gemini retained as backups) extract the merchant, date, amount, income-vs-expense, category, line items, and notes, then store everything **local-first** (IndexedDB, offline-capable, zero-latency search) and sync to a **private GitHub repo** as the backend.
 
 It computes **New Zealand GST** automatically (GST-inclusive price × 3/23, to the cent, manual override allowed), reconciles **output GST − input GST** into the net amount owed to IRD, and exports **CSV** (with line items) for filing.
 

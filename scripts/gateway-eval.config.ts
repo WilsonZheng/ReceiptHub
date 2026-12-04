@@ -1,0 +1,20 @@
+import { defineConfig } from '@playwright/test';
+
+// Real-receipt evaluation of AI extraction against the live gateway (not part of verify.sh / CI).
+// Runs the app's own lib/extract.ts inside Chromium through the Vite dev server, so PDFs go
+// through the real pdf.js rendering and the request comes from an allowed localhost origin.
+//   RH_GATEWAY_TOKEN in .env.local (untracked), receipts in ../ReceiptHub-data
+//   npx playwright test -c scripts/gateway-eval.config.ts
+export default defineConfig({
+  testDir: '.',
+  testMatch: 'gateway-eval.eval.ts',
+  timeout: 60 * 60 * 1000,
+  reporter: 'list',
+  use: { baseURL: 'http://localhost:5179/ReceiptHub/', serviceWorkers: 'block' },
+  webServer: {
+    command: 'npx vite --port 5179 --strictPort',
+    cwd: '..', // webServer runs in this config's folder by default
+    port: 5179,
+    reuseExistingServer: true,
+  },
+});

@@ -119,10 +119,26 @@ export function SettingsScreen({
     { value: 'dark', labelKey: 'dark' },
     { value: 'light', labelKey: 'light' },
   ];
-  const AI_PROVIDERS: { value: AiProvider; label: string }[] = [
+  const AI_PROVIDER_PILLS: { value: AiProvider; label: string }[] = [
+    { value: 'gateway', label: t('aiGatewayName') },
     { value: 'mistral', label: 'Mistral' },
     { value: 'gemini', label: 'Gemini' },
   ];
+  const AI_HINT = {
+    gateway: 'aiHintGateway',
+    mistral: 'aiHintMistral',
+    gemini: 'aiHintGemini',
+  } as const;
+  const AI_PLACEHOLDER = {
+    gateway: 'aiKeyPlaceholderGateway',
+    mistral: 'aiKeyPlaceholderMistral',
+    gemini: 'aiKeyPlaceholderGemini',
+  } as const;
+  // 网关的 app token 由 Wilson 在服务器上发，没有公开控制台可链
+  const AI_CONSOLE: Partial<Record<AiProvider, string>> = {
+    mistral: 'https://console.mistral.ai/api-keys',
+    gemini: 'https://aistudio.google.com/apikey',
+  };
 
   function chooseAiProvider(provider: AiProvider) {
     setAiProvider(provider);
@@ -217,7 +233,7 @@ export function SettingsScreen({
       <section className="panel panel-pad">
         <h3 className="font-bold">{t('aiTitle')}</h3>
         <div className="mt-2 flex gap-1.5" role="group" aria-label={t('aiProvider')}>
-          {AI_PROVIDERS.map((provider) => (
+          {AI_PROVIDER_PILLS.map((provider) => (
             <Pill
               key={provider.value}
               active={aiProvider === provider.value}
@@ -227,28 +243,27 @@ export function SettingsScreen({
           ))}
         </div>
         <p className="mt-1 text-xs" style={{ color: 'var(--color-ink-muted)' }}>
-          {t(aiProvider === 'mistral' ? 'aiHintMistral' : 'aiHintGemini')}{' '}
-          <a
-            href={
-              aiProvider === 'mistral'
-                ? 'https://console.mistral.ai/api-keys'
-                : 'https://aistudio.google.com/apikey'
-            }
-            target="_blank"
-            rel="noreferrer"
-            className="underline"
-          >
-            {t('aiGetKey')} <ExternalLink className="inline h-3 w-3" aria-hidden="true" />
-          </a>
+          {t(AI_HINT[aiProvider])}
+          {AI_CONSOLE[aiProvider] && (
+            <>
+              {' '}
+              <a
+                href={AI_CONSOLE[aiProvider]}
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
+              >
+                {t('aiGetKey')} <ExternalLink className="inline h-3 w-3" aria-hidden="true" />
+              </a>
+            </>
+          )}
         </p>
         <div className="mt-2 grid grid-cols-[1fr_auto_auto] gap-2">
           <input
             type={showAiKey ? 'text' : 'password'}
             value={aiKey}
             onChange={(e) => setAiKeyLocal(e.target.value)}
-            placeholder={t(
-              aiProvider === 'mistral' ? 'aiKeyPlaceholderMistral' : 'aiKeyPlaceholderGemini',
-            )}
+            placeholder={t(AI_PLACEHOLDER[aiProvider])}
             className="field"
           />
           <button

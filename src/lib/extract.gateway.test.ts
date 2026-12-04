@@ -1,0 +1,316 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  extractReceipt,
+  GATEWAY_BASE_URL,
+  GATEWAY_MODEL,
+  GATEWAY_REASONING_EFFORT,
+  type ExtractMeta,
+} from './extract';
+import { rasterizePdf } from './pdfRaster';
+
+// pdf.js needs a real canvas; the gateway path only cares that PDFs become JPEG pages + text.
+vi.mock('./pdfRaster', () => ({ rasterizePdf: vi.fn() }));
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+const CATS = { expense: ['Fuel', 'Equipment', 'Other'], income: ['Sales', 'Other'] };
+const OPTS = {
+  apiKey: 'app-token',
+  provider: 'gateway' as const,
+  categories: CATS,
+  locale: 'en' as const,
+};
+const photo = { blob: new Blob(['x'], { type: 'image/webp' }), kind: 'webp' as const };
+const jpeg = { blob: new Blob(['j'], { type: 'image/jpeg' }), kind: 'jpeg' as const };
+const pdf = { blob: new Blob(['%PDF'], { type: 'application/pdf' }), kind: 'pdf' as const };
+
+const FULL = {
+  merchant: 'Z Energy',
+  date: '2026-10-05',
+  dateText: '05/10/2026',
+  total: '57.80',
+  gst: '7.54',
+  billTo: null,
+  kind: 'expense',
+  category: 'Fuel',
+  items: ['Unleaded 91 ×1'],
+  note: 'Visa',
+};
+
+/** What the gateway returns: an OpenAI chat completion with usage. */
+const gatewayReply = (obj: unknown, usage = { prompt_tokens: 1800, completion_tokens: 90 }) =>
+  new Response(
+    JSON.stringify({
+      id: 'chatcmpl-1',
+      object: 'chat.completion',
+      model: GATEWAY_MODEL,
+      choices: [
+        {
+          index: 0,
+          message: { role: 'assistant', content: JSON.stringify(obj) },
+          finish_reason: 'stop',
+        },
+      ],
+      usage: { ...usage, total_tokens: usage.prompt_tokens + usage.completion_tokens },
+    }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } },
+  );
+
+const gatewayError = (status: number, message: string, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify({ error: { message, type: 'gateway_error', code: null } }), {
+    status,
+    headers,
+  });
+
+function sentBody(spy: { mock: { calls: unknown[][] } }, call = 0) {
+  const init = spy.mock.calls[call][1] as RequestInit;
+  return JSON.parse(String(init.body));
+}
+
+describe('extractReceipt via the AI gateway', () => {
+  it('posts an OpenAI chat request with a system prompt, images and a strict schema', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayReply(FULL));
+
+    const r = await extractReceipt([photo], OPTS);
+
+    const [url, init] = spy.mock.calls[0];
+    expect(url).toBe(`${GATEWAY_BASE_URL}/chat/completions`);
+    expect(String(url)).not.toContain('app-token');
+    expect((init?.headers as Record<string, string>).Authorization).toBe('Bearer app-token');
+    const body = sentBody(spy);
+    expect(body.model).toBe(GATEWAY_MODEL);
+    expect(body.reasoning_effort).toBe(GATEWAY_REASONING_EFFORT);
+    expect(body.stream).toBe(false);
+    // Plain mode: the system message is the whole instruction set.
+    expect(body.messages[0].role).toBe('system');
+    expect(body.messages[0].content).toContain('New Zealand');
+    expect(body.messages[0].content).toContain('Fuel');
+    expect(body.messages[0].content).toContain('Use null for any other unknown field');
+    const parts = body.messages[1].content;
+    expect(body.messages[1].role).toBe('user');
+    expect(parts[0]).toMatchObject({ type: 'text' });
+    expect(parts[1].type).toBe('image_url');
+    expect(parts[1].image_url.url).toMatch(/^data:image\/webp;base64,/);
+    expect(body.response_format).toMatchObject({
+      type: 'json_schema',
+      json_schema: { name: 'receipt_extraction', strict: true },
+    });
+    const schema = body.response_format.json_schema.schema;
+    expect(schema.additionalProperties).toBe(false);
+    expect(schema.required).toEqual(Object.keys(schema.properties));
+
+    expect(r).toMatchObject({
+      merchant: 'Z Energy',
+      date: '2026-10-05',
+      totalCents: 5780,
+      category: 'Fuel',
+      items: ['Unleaded 91 ×1'],
+      note: 'Visa',
+    });
+  });
+
+  it('reports latency and token usage', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      gatewayReply(FULL, { prompt_tokens: 2100, completion_tokens: 120 }),
+    );
+    const metas: ExtractMeta[] = [];
+    await extractReceipt([photo], { ...OPTS, onMeta: (m) => metas.push(m) });
+    expect(metas).toHaveLength(1);
+    expect(metas[0]).toMatchObject({
+      provider: 'gateway',
+      model: GATEWAY_MODEL,
+      attempts: 1,
+      promptTokens: 2100,
+      completionTokens: 120,
+      totalTokens: 2220,
+    });
+    expect(metas[0].ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it('sends every photo as its own image part in one request, capped at four', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayReply(FULL));
+    await extractReceipt([photo, jpeg, photo, photo, photo], OPTS);
+    expect(spy).toHaveBeenCalledTimes(1);
+    const parts = sentBody(spy).messages[1].content;
+    const images = parts.filter((p: { type: string }) => p.type === 'image_url');
+    expect(images).toHaveLength(4);
+    expect(images[1].image_url.url).toMatch(/^data:image\/jpeg;base64,/);
+    expect(parts[0].text).toContain('these 4 images');
+  });
+
+  it('renders PDFs to JPEG pages and adds their text layer', async () => {
+    vi.mocked(rasterizePdf).mockResolvedValue({
+      pages: [new Blob(['p1'], { type: 'image/jpeg' }), new Blob(['p2'], { type: 'image/jpeg' })],
+      text: 'TAX INVOICE INV-0042 Total NZD 115.00',
+    });
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayReply(FULL));
+    await extractReceipt([photo, pdf], OPTS);
+    // The photo used one slot, so the PDF may fill the other three.
+    expect(rasterizePdf).toHaveBeenCalledWith(pdf.blob, 3);
+    const parts = sentBody(spy).messages[1].content;
+    const urls = parts
+      .filter((p: { type: string }) => p.type === 'image_url')
+      .map((p: { image_url: { url: string } }) => p.image_url.url);
+    expect(urls).toHaveLength(3);
+    expect(urls[1]).toMatch(/^data:image\/jpeg;base64,/);
+    expect(JSON.stringify(parts)).not.toContain('application/pdf');
+    expect(parts[0].text).toContain('INV-0042');
+  });
+
+  it('turns an unreadable PDF into a request error without calling the gateway', async () => {
+    vi.mocked(rasterizePdf).mockRejectedValue(new Error('Invalid PDF structure'));
+    const spy = vi.spyOn(globalThis, 'fetch');
+    await expect(extractReceipt([pdf], OPTS)).rejects.toMatchObject({
+      reason: 'request',
+      detail: 'could not read this PDF',
+    });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('rejects a body over the app token limit before sending it', async () => {
+    const big = {
+      blob: new Blob([new Uint8Array(7_500_000)], { type: 'image/jpeg' }),
+      kind: 'jpeg' as const,
+    };
+    const spy = vi.spyOn(globalThis, 'fetch');
+    await expect(extractReceipt([big], OPTS)).rejects.toMatchObject({
+      reason: 'request',
+      status: 413,
+    });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('maps a bad app token (401) to auth and does not retry', async () => {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(gatewayError(401, 'invalid app token'));
+    await expect(extractReceipt([photo], OPTS)).rejects.toMatchObject({
+      reason: 'auth',
+      status: 401,
+      detail: 'invalid app token',
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not wait out a daily cap: a long Retry-After surfaces the 429 at once', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      gatewayError(429, 'daily request cap reached for app receipthub', {
+        'Retry-After': '3600',
+      }),
+    );
+    await expect(extractReceipt([photo], OPTS)).rejects.toMatchObject({
+      reason: 'rate_limit',
+      status: 429,
+      detail: 'daily request cap reached for app receipthub',
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a short rate limit once and then succeeds', async () => {
+    vi.useFakeTimers();
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(gatewayError(429, 'rate limit', { 'Retry-After': '2' }))
+      .mockResolvedValueOnce(gatewayReply(FULL));
+    const pending = extractReceipt([photo], OPTS);
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toMatchObject({ merchant: 'Z Energy' });
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a 503 (backend restarting) once, then reports the service as unavailable', async () => {
+    vi.useFakeTimers();
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(gatewayError(503, 'codex backend unavailable'));
+    const pending = extractReceipt([photo], OPTS);
+    const check = expect(pending).rejects.toMatchObject({
+      reason: 'unavailable',
+      status: 503,
+      detail: 'codex backend unavailable',
+    });
+    await vi.runAllTimersAsync();
+    await check;
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not repeat a gateway timeout (504): one slow call is enough waiting', async () => {
+    const spy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(gatewayError(504, 'upstream timeout'));
+    await expect(extractReceipt([photo], OPTS)).rejects.toMatchObject({
+      reason: 'unavailable',
+      status: 504,
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up after its own timeout without retrying', async () => {
+    vi.useFakeTimers();
+    const spy = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('aborted', 'AbortError')),
+          );
+        }),
+    );
+    const pending = extractReceipt([photo], OPTS);
+    const check = expect(pending).rejects.toMatchObject({
+      reason: 'unavailable',
+      detail: 'no reply after 100s',
+    });
+    await vi.advanceTimersByTimeAsync(100_000);
+    await check;
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps a request too large for the gateway (413) to request', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayError(413, 'request body too large'));
+    await expect(extractReceipt([photo], OPTS)).rejects.toMatchObject({
+      reason: 'request',
+      status: 413,
+    });
+  });
+
+  it('surfaces a refusal or empty content as empty, with the refusal text', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({ choices: [{ message: { content: null, refusal: 'cannot read image' } }] }),
+        { status: 200 },
+      ),
+    );
+    await expect(extractReceipt([photo], OPTS)).rejects.toMatchObject({
+      reason: 'empty',
+      detail: 'cannot read image',
+    });
+  });
+
+  it('applies the same validation as the other providers', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      gatewayReply({
+        ...FULL,
+        date: '2026-05-10', // model read it US-style; the printed text wins
+        dateText: '05/10/2026',
+        total: '1,234.50',
+        category: 'Services', // income-only category on an expense is dropped
+      }),
+    );
+    const r = await extractReceipt([photo], OPTS);
+    expect(r.date).toBe('2026-10-05');
+    expect(r.totalCents).toBe(123450);
+    expect(r.category).toBeUndefined();
+    expect(r.newCategory).toBeUndefined();
+  });
+
+  it('rejects a missing token before calling the gateway', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch');
+    await expect(extractReceipt([photo], { ...OPTS, apiKey: ' ' })).rejects.toMatchObject({
+      reason: 'request',
+    });
+    expect(spy).not.toHaveBeenCalled();
+  });
+});

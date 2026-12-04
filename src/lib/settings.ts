@@ -15,6 +15,7 @@ const CONFIG_KEY = 'rh.config';
 const ADOPTED_KEY = 'rh.cat.adopted'; // 已从记录里收过的分类：用户删掉后不再自动加回
 const AI_PROVIDER_KEY = 'rh.ai.provider';
 const AI_KEYS = {
+  gateway: 'rh.gateway', // per-app token for Wilson's own AI gateway
   mistral: 'rh.mistral',
   gemini: 'rh.gemini', // 保留旧 key 名，现有 Gemini 用户无需迁移
 } as const;
@@ -22,11 +23,19 @@ export const DATA_REPO = 'WilsonZheng/ReceiptHub-data';
 
 export type AiProvider = keyof typeof AI_KEYS;
 
-/** 新用户优先 Mistral；已有 Gemini key 的用户继续沿用 Gemini。 */
+export const AI_PROVIDERS: readonly AiProvider[] = ['gateway', 'mistral', 'gemini'];
+
+/**
+ * 新用户默认走自己的 AI 网关；没有 provider 标记、但以前只存过 Mistral / Gemini key 的旧用户
+ * 继续用原来那家（Mistral 优先，与旧版默认一致）。
+ */
 export function getAiProvider(): AiProvider {
   const saved = localStorage.getItem(AI_PROVIDER_KEY);
-  if (saved === 'mistral' || saved === 'gemini') return saved;
-  return localStorage.getItem(AI_KEYS.gemini) ? 'gemini' : 'mistral';
+  if (AI_PROVIDERS.includes(saved as AiProvider)) return saved as AiProvider;
+  if (localStorage.getItem(AI_KEYS.gateway)) return 'gateway';
+  if (localStorage.getItem(AI_KEYS.mistral)) return 'mistral';
+  if (localStorage.getItem(AI_KEYS.gemini)) return 'gemini';
+  return 'gateway';
 }
 
 export function setAiProvider(provider: AiProvider): void {

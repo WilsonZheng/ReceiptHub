@@ -1,6 +1,9 @@
-// Mistral OCR / Gemini 均由浏览器直连，key 只放请求头且不进 URL。
+// 三家都由浏览器直连（App 没有后端），key/token 只放请求头且不进 URL：
+// - gateway：Wilson 自己的 OpenAI 兼容网关（ChatGPT 订阅），per-app token，默认提供商
+// - mistral / gemini：旧提供商，保留作网关挂掉时的备用，在设置里切换
 // 服务端响应始终视为不可信数据；统一在本文件完成校验和归一化。
 import { toBase64 } from '../sync/github';
+import { rasterizePdf } from './pdfRaster';
 import type { Locale } from './i18n';
 import type { Kind, PhotoKind } from '../data/types';
 import type { AiProvider } from './settings';
@@ -14,9 +17,29 @@ const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models
 // 钉死版本号，避免 `latest` 漂移到这一层用不了的模型上。
 const MISTRAL_MODEL = 'ministral-14b-2512';
 const MISTRAL_ENDPOINT = 'https://api.mistral.ai/v1/chat/completions';
-const MAX_ATTEMPTS = 3;
+// 网关：OpenAI 兼容的 /v1/chat/completions，背后是 codex app-server。plain 模式下 system 消息就是指令。
+// 地址可在构建时用 VITE_AI_GATEWAY_URL 覆盖（网关搬家时不用改代码）。
+export const GATEWAY_BASE_URL = (
+  (import.meta.env.VITE_AI_GATEWAY_URL as string | undefined) ||
+  'https://158-178-140-162.sslip.io/v1'
+).replace(/\/+$/, '');
+// 钉死模型（同 Mistral 的理由：默认值漂移会悄悄改变识别质量）。选型依据见 CLAUDE.md「AI 提取」。
+export const GATEWAY_MODEL = 'gpt-6.1-terra';
+export const GATEWAY_REASONING_EFFORT = 'low';
+// 网关的 app token 请求体上限约 10 MB；留余量给 JSON 外壳。
+const GATEWAY_MAX_BODY_CHARS = 9_500_000;
+
+interface RequestPolicy {
+  attempts: number;
+  timeoutMs: number;
+  // 504 / 客户端超时要不要重试：网关一次识别本来就要十几秒，超时再重来只会让人干等几分钟
+  retryTimeouts: boolean;
+}
+const DIRECT_POLICY: RequestPolicy = { attempts: 3, timeoutMs: 45_000, retryTimeouts: true };
+const GATEWAY_POLICY: RequestPolicy = { attempts: 2, timeoutMs: 100_000, retryTimeouts: false };
 const RETRY_DELAYS_MS = [0, 1_000, 2_500];
-const REQUEST_TIMEOUT_MS = 45_000;
+// Retry-After 比这长（网关的日额度用完会给几小时）就不等了，直接报限流。
+const MAX_RETRY_WAIT_MS = 10_000;
 const MAX_FILES = 4;
 // 客户端兜底上限；两家的服务端上限都没文档化，真超了会由 ExtractError.detail 带回原话。
 const MAX_REQUEST_BODY_CHARS = 18_500_000;
@@ -25,6 +48,7 @@ export type ExtractReason =
   | 'auth'
   | 'billing'
   | 'rate_limit'
+  | 'unavailable' // 服务端 502/503/504 或超时：服务挂了或太慢，不是你的网络
   | 'network'
   | 'request'
   | 'parse'
@@ -56,11 +80,23 @@ export interface Extraction {
   note?: string;
 }
 
+/** 每次成功识别的耗时和用量：验证脚本记录用，UI 不依赖 */
+export interface ExtractMeta {
+  provider: AiProvider;
+  model: string;
+  ms: number;
+  attempts: number;
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+}
+
 interface ExtractOpts {
   apiKey: string;
   provider: AiProvider;
   categories: Record<Kind, string[]>;
   locale: Locale;
+  onMeta?: (meta: ExtractMeta) => void;
 }
 
 interface RawExtraction {
@@ -92,7 +128,8 @@ const GEMINI_RESPONSE_SCHEMA = {
   },
 };
 
-const MISTRAL_RESPONSE_SCHEMA = {
+// OpenAI 风格的 strict JSON schema（Mistral 和网关共用）：每个字段都 required，未知给 null。
+const STRICT_RESPONSE_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
@@ -166,7 +203,7 @@ function buildPrompt(
     '- items: the main line items/services as a list, each entry like "Name ×qty" (keep original product names in any language, e.g. Chinese dish names, max 10 entries; merge trivial ones). If the quantity column is hard to read, qty = line amount ÷ unit price. A receipt with a single line still has one item. An EFTPOS/card terminal slip that lists no products has no items: Purchase, Sale or EFTPOS is the transaction type, not an item, so return [].',
     `- note: other useful info in ${noteLang}: invoice number if present, payment method if visible (not the GST number). Max 80 characters. Separate parts with " · ". Do NOT repeat the items here.`,
     'If multiple attachments are provided, they are photos/pages of the SAME single receipt or invoice — combine them into one record.',
-    provider === 'mistral'
+    provider !== 'gemini'
       ? 'Return total as a decimal string. Use null for any other unknown field and [] for unknown items.'
       : 'Omit any field you cannot determine confidently.',
   ].join('\n');
@@ -186,22 +223,34 @@ function isTransientStatus(status: number): boolean {
   );
 }
 
-function retryDelay(res: Response, attempt: number): number {
+/** Retry-After 的毫秒数；没有或读不到（CORS 没暴露这个头）时返回 null */
+function retryAfterMs(res: Response): number | null {
   const retryAfter = res.headers.get('Retry-After');
-  if (retryAfter !== null) {
-    const seconds = Number(retryAfter);
-    if (Number.isFinite(seconds)) return Math.min(Math.max(seconds * 1_000, 0), 10_000);
-    const at = Date.parse(retryAfter);
-    if (Number.isFinite(at)) return Math.min(Math.max(at - Date.now(), 0), 10_000);
-  }
-  return RETRY_DELAYS_MS[attempt];
+  if (retryAfter === null) return null;
+  const seconds = Number(retryAfter);
+  if (Number.isFinite(seconds)) return Math.max(seconds * 1_000, 0);
+  const at = Date.parse(retryAfter);
+  return Number.isFinite(at) ? Math.max(at - Date.now(), 0) : null;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+class RequestTimeout extends Error {}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
+  } catch (error) {
+    if (timedOut) throw new RequestTimeout();
+    throw error;
   } finally {
     clearTimeout(timer);
   }
@@ -211,28 +260,44 @@ async function postJson(
   url: string,
   headers: Record<string, string>,
   body: string,
-): Promise<Response> {
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+  policy: RequestPolicy,
+): Promise<{ res: Response; attempts: number }> {
+  for (let attempt = 0; attempt < policy.attempts; attempt++) {
+    const last = attempt === policy.attempts - 1;
     try {
-      const res = await fetchWithTimeout(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...headers },
-        body,
-      });
-      if (isTransientStatus(res.status) && attempt < MAX_ATTEMPTS - 1) {
-        await delay(retryDelay(res, attempt + 1));
+      const res = await fetchWithTimeout(
+        url,
+        { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body },
+        policy.timeoutMs,
+      );
+      if (!last && isTransientStatus(res.status)) {
+        if (res.status === 504 && !policy.retryTimeouts) return { res, attempts: attempt + 1 };
+        const wait = retryAfterMs(res);
+        // 日额度用完之类的长等待：重试也没用，立刻把服务端原话报出来
+        if (wait !== null && wait > MAX_RETRY_WAIT_MS) return { res, attempts: attempt + 1 };
+        await delay(wait ?? RETRY_DELAYS_MS[attempt + 1]);
         continue;
       }
-      return res;
-    } catch {
-      if (attempt === MAX_ATTEMPTS - 1) throw new ExtractError('network');
+      return { res, attempts: attempt + 1 };
+    } catch (error) {
+      if (error instanceof RequestTimeout) {
+        if (last || !policy.retryTimeouts) {
+          throw new ExtractError(
+            'unavailable',
+            undefined,
+            `no reply after ${Math.round(policy.timeoutMs / 1_000)}s`,
+          );
+        }
+      } else if (last) {
+        throw new ExtractError('network');
+      }
       await delay(RETRY_DELAYS_MS[attempt + 1]);
     }
   }
   throw new ExtractError('network');
 }
 
-// Mistral 用顶层 `message`/`code`，Gemini 用嵌套 `error.message`；两边都提取成一句话。
+// Mistral 用顶层 `message`/`code`，Gemini 和网关（OpenAI 形状）用嵌套 `error.message`；都提取成一句话。
 function errorDetail(text: string): string | undefined {
   const raw = text.trim();
   if (!raw) return undefined;
@@ -282,6 +347,9 @@ async function throwForStatus(res: Response): Promise<void> {
   }
   if (res.status === 413 || res.status === 415 || res.status === 422) {
     throw new ExtractError('request', res.status, detail);
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    throw new ExtractError('unavailable', res.status, detail);
   }
   throw new ExtractError('network', res.status, detail);
 }
@@ -452,11 +520,22 @@ async function extractGemini(
   });
 
   if (body.length > MAX_REQUEST_BODY_CHARS) throw new ExtractError('request');
-  const res = await postJson(GEMINI_ENDPOINT, { 'x-goog-api-key': opts.apiKey }, body);
+  const started = Date.now();
+  const { res, attempts } = await postJson(
+    GEMINI_ENDPOINT,
+    { 'x-goog-api-key': opts.apiKey },
+    body,
+    DIRECT_POLICY,
+  );
   await throwForStatus(res);
   let json: {
     candidates?: { content?: { parts?: { text?: string }[] }; finishReason?: string }[];
     promptFeedback?: { blockReason?: string };
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      totalTokenCount?: number;
+    };
   };
   try {
     json = (await res.json()) as typeof json;
@@ -470,6 +549,15 @@ async function extractGemini(
   if (!text) throw new ExtractError('empty');
   const out = normalizeExtraction(parseJsonText(text), opts.categories);
   if (!hasExtraction(out)) throw new ExtractError('empty');
+  opts.onMeta?.({
+    provider: 'gemini',
+    model: GEMINI_MODEL,
+    ms: Date.now() - started,
+    attempts,
+    promptTokens: json.usageMetadata?.promptTokenCount,
+    completionTokens: json.usageMetadata?.candidatesTokenCount,
+    totalTokens: json.usageMetadata?.totalTokenCount,
+  });
   return out;
 }
 
@@ -506,26 +594,147 @@ async function extractMistral(
       json_schema: {
         name: 'receipt_extraction',
         description: 'Structured fields from a New Zealand receipt or invoice',
-        schema: MISTRAL_RESPONSE_SCHEMA,
+        schema: STRICT_RESPONSE_SCHEMA,
         strict: true,
       },
     },
   });
 
   if (body.length > MAX_REQUEST_BODY_CHARS) throw new ExtractError('request');
-  const res = await postJson(MISTRAL_ENDPOINT, { Authorization: `Bearer ${opts.apiKey}` }, body);
+  const started = Date.now();
+  const { res, attempts } = await postJson(
+    MISTRAL_ENDPOINT,
+    { Authorization: `Bearer ${opts.apiKey}` },
+    body,
+    DIRECT_POLICY,
+  );
+  return readChatCompletion(res, opts, (usage) => ({
+    provider: 'mistral',
+    model: MISTRAL_MODEL,
+    ms: Date.now() - started,
+    attempts,
+    ...usage,
+  }));
+}
+
+interface ChatCompletion {
+  choices?: { message?: { content?: string | null; refusal?: string | null } }[];
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+}
+
+/** OpenAI 形状的回复（Mistral、网关）→ 校验后的 Extraction，顺便报告用量 */
+async function readChatCompletion(
+  res: Response,
+  opts: ExtractOpts,
+  meta: (
+    usage: Pick<ExtractMeta, 'promptTokens' | 'completionTokens' | 'totalTokens'>,
+  ) => ExtractMeta,
+): Promise<Extraction> {
   await throwForStatus(res);
-  let json: { choices?: { message?: { content?: string } }[] };
+  let json: ChatCompletion;
   try {
-    json = (await res.json()) as typeof json;
+    json = (await res.json()) as ChatCompletion;
   } catch {
     throw new ExtractError('parse');
   }
-  const text = json.choices?.[0]?.message?.content?.trim();
-  if (!text) throw new ExtractError('empty');
+  const message = json.choices?.[0]?.message;
+  const text = message?.content?.trim();
+  if (!text) {
+    throw new ExtractError('empty', undefined, message?.refusal?.slice(0, 200) || undefined);
+  }
   const out = normalizeExtraction(parseJsonText(text), opts.categories);
   if (!hasExtraction(out)) throw new ExtractError('empty');
+  opts.onMeta?.(
+    meta({
+      promptTokens: json.usage?.prompt_tokens,
+      completionTokens: json.usage?.completion_tokens,
+      totalTokens: json.usage?.total_tokens,
+    }),
+  );
   return out;
+}
+
+/**
+ * 网关只收图片：照片原样送，PDF 先在浏览器里渲染成 JPEG（每份最多占满剩下的名额），
+ * 数字 PDF 的文字层一并附上，金额和发票号能逐字对上。
+ */
+async function gatewayAttachments(
+  files: { blob: Blob; kind: PhotoKind }[],
+): Promise<{ images: string[]; pdfText: string[] }> {
+  const images: string[] = [];
+  const pdfText: string[] = [];
+  for (const f of files) {
+    const room = MAX_FILES - images.length;
+    if (room <= 0) break;
+    if (f.kind === 'pdf') {
+      let pdf;
+      try {
+        pdf = await rasterizePdf(f.blob, room);
+      } catch {
+        throw new ExtractError('request', undefined, 'could not read this PDF');
+      }
+      if (pdf.text) pdfText.push(pdf.text);
+      for (const page of pdf.pages) {
+        images.push(`data:image/jpeg;base64,${await toBase64(page)}`);
+      }
+    } else {
+      images.push(`data:${f.blob.type || 'image/webp'};base64,${await toBase64(f.blob)}`);
+    }
+  }
+  return { images, pdfText };
+}
+
+async function extractGateway(
+  files: { blob: Blob; kind: PhotoKind }[],
+  opts: ExtractOpts,
+): Promise<Extraction> {
+  const { images, pdfText } = await gatewayAttachments(files);
+  if (!images.length) throw new ExtractError('request');
+  const intro =
+    images.length > 1
+      ? `Extract the receipt or invoice shown in these ${images.length} images.`
+      : 'Extract the receipt or invoice shown in this image.';
+  const text = pdfText.length
+    ? `${intro}\nText layer of the PDF pages (exact characters; trust it for numbers, the images for layout):\n${pdfText.join('\n---\n')}`
+    : intro;
+  const body = JSON.stringify({
+    model: GATEWAY_MODEL,
+    reasoning_effort: GATEWAY_REASONING_EFFORT,
+    stream: false,
+    messages: [
+      { role: 'system', content: buildPrompt(opts.categories, opts.locale, 'gateway') },
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text },
+          ...images.map((url) => ({ type: 'image_url', image_url: { url } })),
+        ],
+      },
+    ],
+    response_format: {
+      type: 'json_schema',
+      json_schema: {
+        name: 'receipt_extraction',
+        schema: STRICT_RESPONSE_SCHEMA,
+        strict: true,
+      },
+    },
+  });
+  if (body.length > GATEWAY_MAX_BODY_CHARS) throw new ExtractError('request', 413);
+  const started = Date.now();
+  const { res, attempts } = await postJson(
+    `${GATEWAY_BASE_URL}/chat/completions`,
+    { Authorization: `Bearer ${opts.apiKey}` },
+    body,
+    GATEWAY_POLICY,
+  );
+  return readChatCompletion(res, opts, (usage) => ({
+    provider: 'gateway',
+    model: GATEWAY_MODEL,
+    ms: Date.now() - started,
+    attempts,
+    ...usage,
+  }));
 }
 
 export async function extractReceipt(
@@ -534,5 +743,6 @@ export async function extractReceipt(
 ): Promise<Extraction> {
   const files = inputFiles.slice(0, MAX_FILES);
   if (!files.length || !opts.apiKey.trim()) throw new ExtractError('request');
+  if (opts.provider === 'gateway') return extractGateway(files, opts);
   return opts.provider === 'mistral' ? extractMistral(files, opts) : extractGemini(files, opts);
 }

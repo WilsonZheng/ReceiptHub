@@ -21,11 +21,17 @@ export default defineConfig({
     __APP_COMMIT__: JSON.stringify(commitSha()),
     __APP_BUILT_AT__: JSON.stringify(new Date().toISOString()),
   },
+  // dev 下首次用到 pdf.js 时才预构建会触发整页重载；提前收进来
+  optimizeDeps: { include: ['pdfjs-dist'] },
   plugins: [
     react(),
     tailwindcss(),
     VitePWA({
       registerType: 'prompt', // 应用内横幅提示更新，点击即切换——避免"杀两次进程"才见新版
+      workbox: {
+        // pdf.js 的 worker 是 .mjs，默认的 glob 不收；不预缓存的话新版部署后旧页面会拿不到旧 worker
+        globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,webmanifest}'],
+      },
 
       manifest: {
         name: 'ReceiptHub',
@@ -39,8 +45,18 @@ export default defineConfig({
         theme_color: '#050505',
         categories: ['finance', 'productivity'],
         icons: [
-          { src: 'icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
-          { src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
+          {
+            src: 'icons/icon-192.png',
+            sizes: '192x192',
+            type: 'image/png',
+            purpose: 'any maskable',
+          },
+          {
+            src: 'icons/icon-512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'any maskable',
+          },
         ],
       },
     }),

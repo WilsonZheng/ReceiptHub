@@ -1,6 +1,6 @@
 # CLAUDE.md — ReceiptHub
 
-自用 invoice/receipt 管理 PWA。React 19 + TS strict + Tailwind v4 + Dexie，托管 GitHub Pages，数据存私有仓库，AI 提取默认走 Mistral OCR、可切 Gemini。**$0/月，零后端。**
+自用 invoice/receipt 管理 PWA。React 19 + TS strict + Tailwind v4 + Dexie，托管 GitHub Pages，数据存私有仓库，AI 提取默认走 Wilson 自己的 AI 网关（ChatGPT 订阅），Mistral / Gemini 保留作备用。**$0/月，零后端。**
 
 ## 命令
 
@@ -11,6 +11,7 @@ npm run build            # tsc --noEmit && vite build（CI 同款）
 npx vitest run           # 单元测试（node 环境，fake-indexeddb）
 npx playwright test      # e2e（自动起 preview 服务器，需先 build 产出 dist/）
 npx prettier --write src e2e
+npm run eval:ai          # 真实票据验证 AI 识别（打线上网关，不进 CI）：token 放 .env.local 的 RH_GATEWAY_TOKEN，票据读 ../ReceiptHub-data；EVAL_SAMPLE=20 抽样，EVAL_PROVIDER=gemini EVAL_KEY=… 可对比旧提供商
 ```
 
 ## AI 协作基础设施
@@ -88,12 +89,19 @@ UI 只读写 IndexedDB（Dexie 4 表：receipts/photos/outbox/kv）
 7. Google Drive 上传无需任何代码：iOS 文件选择器的「浏览」= 系统 Files App，Drive/Dropbox 是其官方接入方。不要去接 Google Picker API。
 8. **`backdrop-filter` 双重陷阱**：它让元素变成原子层叠上下文（内部 z-index 出不去，菜单会被后续内容盖住）且成为 `fixed` 后代的包含块（全屏遮罩缩成自身大小）。规则：毛玻璃只放在纯视觉壳上，绝对/固定定位的弹层（菜单、遮罩）必须挂在**无滤镜的外层**（见 TopNav 结构）。
 
-## AI 提取（Mistral / Gemini）
+## AI 提取（网关 / Mistral / Gemini）
 
-- 提供商存 `rh.ai.provider`；Mistral / Gemini key 分别存 localStorage `rh.mistral` / `rh.gemini`。新用户默认 Mistral；没有 provider 标记但已有 `rh.gemini` 的旧用户继续走 Gemini。key 只进请求头、不进 URL。
-- **Mistral（推荐）**：`POST /v1/chat/completions`，钉死模型 `ministral-14b-2512`（禁止 `latest`，会漂移到本层级用不了的模型）。图片走 base64 `image_url`、PDF 走 base64 `document_url`，全部附件（上限 4）放进**同一个请求**的 `messages[0].content`，模型自己跨页合并；结构化输出用 `response_format: json_schema` + `strict: true`。金额 schema 刻意用 decimal string（不用 JSON number），规避 strict constrained decoding 偶发的浮点无限展开/截断。
+- 提供商存 `rh.ai.provider`（`gateway` / `mistral` / `gemini`）；网关 app token、Mistral key、Gemini key 分别存 localStorage `rh.gateway` / `rh.mistral` / `rh.gemini`。新用户默认网关；没有 provider 标记的旧用户按已存的 key 继续用原来那家（网关 > Mistral > Gemini）。key/token 只进请求头、不进 URL。**切回旧提供商**：设置 → AI 识别 → 点 Mistral 或 Gemini（各自的 key 一直留着），不用改代码、不用重新部署。
+- **网关（默认）**：Wilson 自己的 OpenAI 兼容网关（repo `codex-gateway-lab`，背后是 ChatGPT 订阅上的 `codex app-server`），`POST {GATEWAY_BASE_URL}/chat/completions`。地址默认写在 `extract.ts`，构建时可用 `VITE_AI_GATEWAY_URL` 覆盖。App 没有后端，所以 per-app token（`receipthub`，有日请求/日 token 上限、可单独吊销）和 API key 一样存在浏览器里；网关按 app 配置的 CORS 白名单放行 `https://wilsonzheng.github.io` 和 `http://localhost:*`。token 在服务器 `~/.config/codex-gateway/apps/` 里，**永远不进仓库**。
+  - 请求：`messages[0]` 是 system（plain 模式下它就是全部指令，即 `buildPrompt`），`messages[1]` 是 user：一段文字 + 每张图一个 `image_url` data URL；`response_format: json_schema` + `strict: true`，schema 与 Mistral 共用（`STRICT_RESPONSE_SCHEMA`）；模型钉死 `GATEWAY_MODEL`，`reasoning_effort` 见 `GATEWAY_REASONING_EFFORT`。
+  - **网关只收图片**：PDF 在浏览器里用 pdf.js（`lib/pdfRaster.ts`，懒加载，不进主包）按长边 1600px 渲染成 JPEG，最多占满 4 张的名额；数字 PDF 的文字层一并放进 user 文字里，金额和发票号能逐字对上。pdf.js 的 worker 是 `.mjs`，`vite.config.ts` 的 `globPatterns` 特意收了 `mjs`，否则新版部署后旧页面拿不到旧 worker。
+  - 超时和重试按提供商分（`RequestPolicy`）：网关一次识别本来就要十几秒，客户端超时 100 秒、最多 2 次；**504 和客户端超时不重试**（重来只会让人干等几分钟）；429 的 `Retry-After` 超过 10 秒（日额度用完）直接报，不等。请求体超过约 9.5 MB 在客户端拒绝（网关对 app token 的上限约 10 MB）。
+  - 502/503/504 和超时归「服务不可用」（`unavailable`），提示过一分钟再试或去设置换提供商；以前一律说成「网络仍然失败」。
+  - `onMeta` 回调报告每次识别的耗时、重试次数和 token 用量（`usage`），给验证脚本用。
+  - **验证脚本**（`scripts/gateway-eval.*`）：Playwright 起 Vite dev server，在 Chromium 里直接 `import` App 自己的 `lib/extract.ts`，所以 PDF 走真实 pdf.js、请求来自 CORS 允许的 localhost。以数据仓库里已确认的记录为标准答案，打印各字段准确率、延迟 p50/p95、平均 token；逐张明细（含个人数据）写到系统临时目录，不进仓库。Playwright 的 webServer 默认在配置文件所在目录启动，配置里必须写 `cwd: '..'`，否则 Vite 根目录不对、模块全 404。
+- **Mistral（备用）**：`POST /v1/chat/completions`，钉死模型 `ministral-14b-2512`（禁止 `latest`，会漂移到本层级用不了的模型）。图片走 base64 `image_url`、PDF 走 base64 `document_url`，全部附件（上限 4）放进**同一个请求**的 `messages[0].content`，模型自己跨页合并；结构化输出用 `response_format: json_schema` + `strict: true`。金额 schema 刻意用 decimal string（不用 JSON number），规避 strict constrained decoding 偶发的浮点无限展开/截断。
 - **为什么不用 `/v1/ocr`（踩过的坑，别改回去）**：Mistral 免费订阅层**不包含任何 OCR 模型**。七个 `mistral-ocr-*` 全部在 `/v1/ocr` 上返回 429，`x-ratelimit-limit-req-minute: 0`。限额是**按模型**算的，0 的含义是"这个模型不在你的层级"，不是"你用超了"——Mistral 对此有两种表达：`mistral-large-latest` 给明确的 403 `This model is not available in your subscription tier`，其余给限额 0 的 429，后者极易误判成限流。免费层实测可用：`ministral-14b-2512`（每分钟 30 次）、`ministral-8b-2512`（188 次）、`ministral-3b-latest`（750 次）；不可用：`mistral-small` / `medium` / `magistral-small` / 全部 OCR。诊断方法是 curl 打一次看那个响应头。
-- **Gemini（兼容选项）**：`gemini-2.5-flash`，图片/PDF 走 `inline_data`，多页合并进一个请求；请求体超过约 18.5MB 在客户端拒绝。浏览器 CORS 已实测支持。
+- **Gemini（备用）**：`gemini-2.5-flash`，图片/PDF 走 `inline_data`，多页合并进一个请求；请求体超过约 18.5MB 在客户端拒绝。浏览器 CORS 已实测支持。
 - **日期日在前**：模型偶尔把 `05/10/2026` 读成美式 5 月 10 日。schema 额外要 `dateText`（票面原文），`parsePrintedDate` 在客户端按 NZ 日在前重新解析（`YYYY/MM/DD` 年在前除外），优先于模型给的 `date`；原文带月份单词或解析出不存在的日期（海外单据 `05/13/2026`）时才退回模型的 `date`。prompt 里也写明了日在前。
 - **收入发票记客户**：schema 另要 `billTo`，`kind: income` 时商家记 `billTo`（以前 7 张销售发票的商家全是自己公司 Fastbolt，看不出是哪个客户付的）。`issuer`/`billTo` 都留在 `Extraction` 里，拍照页手动切换收支时商家名跟着换。
 - **票面 GST**：schema 另要 `gst`。比 3/23 少 2 分以上才用票面值（`gstCents`）：卖方没注册 GST、政府罚款（给 0），混合票据（买车发票里注册费不含 GST）给票面数；差几分是四舍五入照常自动；比 3/23 还多是读错了，丢弃。详情页编辑保留这个值（`gstOverride`），改金额才回到 3/23。
@@ -125,7 +133,7 @@ UI 只读写 IndexedDB（Dexie 4 表：receipts/photos/outbox/kv）
 
 ## e2e 约定（Playwright）
 
-- mock GitHub API 用 `page.route` 内存 Map（见 `mockGithub`）；mock Mistral/Gemini 同理。
+- mock GitHub API 用 `page.route` 内存 Map（见 `mockGithub`）；mock 网关（`**/v1/chat/completions`）/Mistral/Gemini 同理。PDF 的 e2e 用 `tinyPdf()` 现场生成一页 PDF，走真实的 pdf.js 渲染。
 - `getByRole` 的 `name` 默认**子串+大小写不敏感**；`exact: true` 则**大小写敏感**（曾因 'all'≠'All' 翻车）。Tab 按钮可访问名含 emoji 前缀（"📷 拍照"），中文断言时注意 strict mode 多元素冲突。
 - 锁屏解锁 helper 直接填 PAT；测试值 `github_pat_test`。
 - **用 WebKit 模拟 iPhone 时要用 `webkit.launchPersistentContext`**：默认的 `newContext` 相当于 Safari 无痕模式，IndexedDB 存不了 Blob（`UnknownError: Error preparing Blob/File data to be stored in object store`），照片保存/云端照片下载都会失败，看起来像 App 的 bug，其实不是。

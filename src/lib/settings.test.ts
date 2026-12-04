@@ -1,6 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_CONFIG, type Receipt } from '../data/types';
-import { addCategoryToConfig, adoptUsedCategories, getConfig, setConfig } from './settings';
+import {
+  addCategoryToConfig,
+  adoptUsedCategories,
+  getAiKey,
+  getAiProvider,
+  getConfig,
+  setAiKey,
+  setAiProvider,
+  setConfig,
+} from './settings';
 
 const mem = new Map<string, string>();
 vi.stubGlobal('localStorage', {
@@ -75,5 +84,40 @@ describe('category config', () => {
   it('ignores deleted records when adopting', () => {
     adoptUsedCategories([{ ...rec('company', 'Ghost'), deleted: true }]);
     expect(getConfig().categories.company.expense).not.toContain('Ghost');
+  });
+});
+
+describe('AI provider choice', () => {
+  it('defaults new users to the gateway', () => {
+    expect(getAiProvider()).toBe('gateway');
+  });
+
+  it('keeps users who only ever saved a Mistral or Gemini key on that provider', () => {
+    mem.set('rh.gemini', 'g');
+    expect(getAiProvider()).toBe('gemini');
+    mem.set('rh.mistral', 'm');
+    expect(getAiProvider()).toBe('mistral');
+  });
+
+  it('prefers a saved gateway token over old keys when nothing was chosen', () => {
+    mem.set('rh.mistral', 'm');
+    mem.set('rh.gateway', 't');
+    expect(getAiProvider()).toBe('gateway');
+  });
+
+  it('an explicit choice wins, so the old provider can be switched back on', () => {
+    setAiKey('gateway', 'token ');
+    setAiKey('mistral', 'm');
+    setAiProvider('mistral');
+    expect(getAiProvider()).toBe('mistral');
+    expect(getAiKey()).toBe('m');
+    expect(getAiKey('gateway')).toBe('token');
+    setAiProvider('gateway');
+    expect(getAiKey()).toBe('token');
+  });
+
+  it('ignores an unknown saved provider', () => {
+    mem.set('rh.ai.provider', 'openai');
+    expect(getAiProvider()).toBe('gateway');
   });
 });

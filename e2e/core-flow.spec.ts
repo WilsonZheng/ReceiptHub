@@ -453,14 +453,21 @@ test('a receipt dated in a filed GST period can move to the open period', async 
   );
 });
 
-test('AI provider settings keep separate Mistral/Gemini keys and legacy Gemini users', async ({
+test('AI provider settings: gateway by default, separate keys, switch back to the old provider', async ({
   page,
 }) => {
   await openMore(page, 'Settings');
-  await expect(page.getByRole('button', { name: 'Mistral', exact: true })).toHaveAttribute(
+  await expect(page.getByRole('button', { name: 'Gateway', exact: true })).toHaveAttribute(
     'aria-pressed',
     'true',
   );
+  // 网关的 token 是 Wilson 在服务器上发的，没有公开的控制台可链
+  await expect(page.getByRole('link', { name: 'Open key console' })).toHaveCount(0);
+  await page.getByPlaceholder('ReceiptHub app token').fill('gateway-test-token');
+  await page.getByRole('button', { name: 'Save', exact: true }).first().click();
+
+  await page.getByRole('button', { name: 'Mistral', exact: true }).click();
+  await expect(page.getByRole('link', { name: 'Open key console' })).toBeVisible();
   await page.getByPlaceholder('Mistral API key').fill('mistral-test-key');
   await page.getByRole('button', { name: 'Save', exact: true }).first().click();
 
@@ -469,21 +476,26 @@ test('AI provider settings keep separate Mistral/Gemini keys and legacy Gemini u
   await page.getByRole('button', { name: 'Save', exact: true }).first().click();
   await page.getByRole('button', { name: 'Mistral', exact: true }).click();
   await expect(page.getByPlaceholder('Mistral API key')).toHaveValue('mistral-test-key');
+  await page.getByRole('button', { name: 'Gateway', exact: true }).click();
+  await expect(page.getByPlaceholder('ReceiptHub app token')).toHaveValue('gateway-test-token');
   await expect(
     page.evaluate(() => ({
       provider: localStorage.getItem('rh.ai.provider'),
+      gateway: localStorage.getItem('rh.gateway'),
       mistral: localStorage.getItem('rh.mistral'),
       gemini: localStorage.getItem('rh.gemini'),
     })),
   ).resolves.toEqual({
-    provider: 'mistral',
+    provider: 'gateway',
+    gateway: 'gateway-test-token',
     mistral: 'mistral-test-key',
     gemini: 'gemini-test-key',
   });
 
-  // 没有 provider 标记的旧用户仍自动使用原来的 rh.gemini key。
+  // 没有 provider 标记、只存过 Gemini key 的旧用户仍自动使用原来的 rh.gemini key。
   await page.evaluate(() => {
     localStorage.removeItem('rh.ai.provider');
+    localStorage.removeItem('rh.gateway');
     localStorage.removeItem('rh.mistral');
   });
   await page.reload();
@@ -493,6 +505,136 @@ test('AI provider settings keep separate Mistral/Gemini keys and legacy Gemini u
     'true',
   );
   await expect(page.getByPlaceholder('Gemini API key')).toHaveValue('gemini-test-key');
+});
+
+/** 一页的最小 PDF，带一行文字层；xref 偏移按实际字节算，pdf.js 不用走修复路径 */
+function tinyPdf(text: string): Buffer {
+  const stream = `BT /F1 24 Tf 40 100 Td (${text}) Tj ET`;
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+  ];
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  objects.forEach((body, i) => {
+    offsets.push(out.length);
+    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  out += offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('');
+  out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(out, 'latin1');
+}
+
+test('gateway AI fill: photo and PDF go out as images with a strict schema, form is filled', async ({
+  page,
+}) => {
+  const bodies: {
+    model: string;
+    messages: {
+      role: string;
+      content: string | { type: string; text?: string; image_url?: { url: string } }[];
+    }[];
+    response_format: { type: string; json_schema: { strict: boolean } };
+  }[] = [];
+  const auth: (string | undefined)[] = [];
+  await page.route('**/v1/chat/completions', (route) => {
+    bodies.push(route.request().postDataJSON());
+    auth.push(route.request().headers()['authorization']);
+    route.fulfill({
+      json: {
+        choices: [
+          {
+            message: {
+              role: 'assistant',
+              content: JSON.stringify({
+                merchant: 'Mitre 10',
+                date: null,
+                dateText: '03/11/2026',
+                total: '115.00',
+                gst: '15.00',
+                billTo: null,
+                kind: 'expense',
+                category: 'Equipment',
+                items: ['Drill ×1'],
+                note: 'INV-0042',
+              }),
+            },
+          },
+        ],
+        usage: { prompt_tokens: 1500, completion_tokens: 80, total_tokens: 1580 },
+      },
+    });
+  });
+  await page.evaluate(() => localStorage.setItem('rh.gateway', 'gateway-test-token'));
+  await page.reload();
+
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Upload from library').click();
+  await (
+    await chooserPromise
+  ).setFiles([
+    { name: 'receipt.png', mimeType: 'image/png', buffer: PNG },
+    { name: 'invoice.pdf', mimeType: 'application/pdf', buffer: tinyPdf('TAX INVOICE INV-0042') },
+  ]);
+
+  await page.getByRole('button', { name: 'AI fill · Gateway' }).click();
+  await expect(page.getByPlaceholder('Merchant', { exact: true })).toHaveValue('Mitre 10');
+  await expect(page.getByPlaceholder('Total (incl. GST)')).toHaveValue('115.00');
+  await expect(page.getByRole('button', { name: /^Date: / })).toHaveAccessibleName(
+    'Date: 3 Nov 2026',
+  );
+  await expect(page.getByPlaceholder('Note (optional)')).toHaveValue('INV-0042');
+
+  expect(bodies).toHaveLength(1);
+  expect(auth[0]).toBe('Bearer gateway-test-token');
+  const body = bodies[0];
+  expect(body.response_format).toMatchObject({
+    type: 'json_schema',
+    json_schema: { strict: true },
+  });
+  expect(body.messages[0].role).toBe('system');
+  const parts = body.messages[1].content as {
+    type: string;
+    text?: string;
+    image_url?: { url: string };
+  }[];
+  const urls = parts.filter((p) => p.type === 'image_url').map((p) => p.image_url!.url);
+  // 照片 1 张 + PDF 渲染出的 1 页；PDF 本身不发出去
+  expect(urls).toHaveLength(2);
+  expect(urls[1]).toMatch(/^data:image\/jpeg;base64,/);
+  expect(JSON.stringify(parts)).not.toContain('application/pdf');
+  expect(parts[0].text).toContain('TAX INVOICE INV-0042');
+});
+
+test('gateway down: AI fill says the service is unavailable, not that your network failed', async ({
+  page,
+}) => {
+  let calls = 0;
+  await page.route('**/v1/chat/completions', (route) => {
+    calls++;
+    route.fulfill({
+      status: 504,
+      json: { error: { message: 'codex turn timed out', type: 'timeout' } },
+    });
+  });
+  await page.evaluate(() => localStorage.setItem('rh.gateway', 'gateway-test-token'));
+  await page.reload();
+  const chooserPromise = page.waitForEvent('filechooser');
+  await page.getByText('Upload from library').click();
+  await (
+    await chooserPromise
+  ).setFiles({ name: 'receipt.png', mimeType: 'image/png', buffer: PNG });
+  await page.getByRole('button', { name: 'AI fill · Gateway' }).click();
+  await expect(page.getByText(/AI service is down or did not answer in time/)).toBeVisible();
+  await expect(page.getByText(/codex turn timed out/)).toBeVisible();
+  // 按钮恢复可点，可以马上重试
+  await expect(page.getByRole('button', { name: 'AI fill · Gateway' })).toBeEnabled();
+  expect(calls).toBe(1);
 });
 
 test('custom localized date picker: sheet opens, pick a day, value updates', async ({ page }) => {

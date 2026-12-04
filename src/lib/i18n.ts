@@ -152,6 +152,8 @@ const en = {
   aiErrBilling:
     'AI provider says this account has no active plan: reactivate the free plan or add billing in its console, or switch provider in Settings',
   aiErrRate: 'AI provider rate limited: check your account still has API quota in its console',
+  aiErrUnavailable:
+    'AI service is down or did not answer in time: try again in a minute, or switch provider in Settings',
   aiErrNetwork: 'Network still failed after retries: check connection and try again',
   aiErrRequest: 'This file could not be sent: try a smaller image or PDF',
   aiErrEmpty: 'AI could not find receipt details: try a clearer, tighter photo',
@@ -160,12 +162,16 @@ const en = {
   remove: 'Remove',
   aiTitle: 'AI extraction',
   aiProvider: 'AI provider',
+  aiGatewayName: 'Gateway',
+  aiKeyPlaceholderGateway: 'ReceiptHub app token',
   aiKeyPlaceholderMistral: 'Mistral API key',
   aiKeyPlaceholderGemini: 'Gemini API key',
+  aiHintGateway:
+    'Recommended. Your own AI gateway, no Mistral or Gemini key needed. Files are sent to it only when you tap AI fill; the app token stays on this device.',
   aiHintMistral:
-    'Recommended for receipts. Files are sent to Mistral only when you tap AI fill; the key stays on this device.',
+    'Backup option. Files are sent to Mistral only when you tap AI fill; the key stays on this device.',
   aiHintGemini:
-    'Existing option. Files are sent to Google only when you tap AI fill; the key stays on this device.',
+    'Backup option. Files are sent to Google only when you tap AI fill; the key stays on this device.',
   aiGetKey: 'Open key console',
   saveKey: 'Save',
   save: 'Save',
@@ -460,6 +466,7 @@ const zh: Record<MsgKey, string> = {
   aiErrBilling:
     'AI 提供商说这个账号没有有效的订阅：请到它的控制台重新激活免费计划或绑定付款方式，或在设置里换一家',
   aiErrRate: 'AI 提供商限流：请到控制台确认账号还有可用的 API 额度',
+  aiErrUnavailable: 'AI 服务暂时不可用或响应超时：请过一分钟再试，或在设置里换一家提供商',
   aiErrNetwork: '网络仍然失败：已自动重试，请检查网络后再试',
   aiErrRequest: '文件无法发送：请换用更小的图片或 PDF',
   aiErrEmpty: 'AI 没找到票据信息：请重拍更清晰、更贴近票面的照片',
@@ -468,10 +475,14 @@ const zh: Record<MsgKey, string> = {
   remove: '移除',
   aiTitle: 'AI 识别',
   aiProvider: 'AI 提供商',
+  aiGatewayName: '网关',
+  aiKeyPlaceholderGateway: 'ReceiptHub app token',
   aiKeyPlaceholderMistral: 'Mistral API key',
   aiKeyPlaceholderGemini: 'Gemini API key',
-  aiHintMistral: '推荐用于票据识别。只有点击 AI 识别时文件才会发送给 Mistral；key 仅保存在本机。',
-  aiHintGemini: '保留的现有选项。只有点击 AI 识别时文件才会发送给 Google；key 仅保存在本机。',
+  aiHintGateway:
+    '推荐。走你自己的 AI 网关，不需要 Mistral 或 Gemini 的 key。只有点击 AI 识别时文件才会发给网关；app token 仅保存在本机。',
+  aiHintMistral: '备用选项。只有点击 AI 识别时文件才会发送给 Mistral；key 仅保存在本机。',
+  aiHintGemini: '备用选项。只有点击 AI 识别时文件才会发送给 Google；key 仅保存在本机。',
   aiGetKey: '打开 Key 控制台',
   saveKey: '保存',
   save: '保存',

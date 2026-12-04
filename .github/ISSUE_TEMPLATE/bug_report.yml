@@ -35,5 +35,5 @@ body:
       label: 涉及面
       options:
         - label: 数据/同步相关（涉及 IndexedDB 或云端仓库）
-        - label: AI 识别相关（Gemini 提取结果）
+        - label: AI 识别相关（网关 / Mistral / Gemini 提取结果）
         - label: 仅 UI 显示
