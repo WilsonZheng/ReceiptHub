@@ -11,7 +11,11 @@ export default defineConfig({
   testMatch: '*.eval.ts',
   timeout: 60 * 60 * 1000,
   reporter: 'list',
-  use: { baseURL: 'http://localhost:5179/ReceiptHub/', serviceWorkers: 'block' },
+  // EVAL_BASE_URL=https://wilsonzheng.github.io/ReceiptHub/ checks the deployed site (real CORS origin)
+  use: {
+    baseURL: process.env.EVAL_BASE_URL ?? 'http://localhost:5179/ReceiptHub/',
+    serviceWorkers: 'block',
+  },
   webServer: {
     command: 'npx vite --port 5179 --strictPort',
     cwd: '..', // webServer runs in this config's folder by default

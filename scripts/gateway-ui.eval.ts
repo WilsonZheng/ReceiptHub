@@ -152,6 +152,11 @@ test('AI fill on the capture screen against the live gateway', async ({ page }) 
 
   // Error state: a wrong token must say the key is invalid, show the gateway's words, and let
   // the user try again. One bad call only (10 in 10 minutes would block this IP for an hour).
+  // EVAL_SKIP_BAD_TOKEN=1 leaves it out (e.g. when re-checking the deployed site).
+  if (process.env.EVAL_SKIP_BAD_TOKEN) {
+    console.log(`screenshots: ${SHOTS}`);
+    return;
+  }
   await page.evaluate(() => localStorage.setItem('rh.gateway', 'not-a-real-token'));
   await page.reload();
   const rec = findRecord(ids[0]);
