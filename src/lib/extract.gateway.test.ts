@@ -261,9 +261,9 @@ describe('extractReceipt via the AI gateway', () => {
     const pending = extractReceipt([photo], OPTS);
     const check = expect(pending).rejects.toMatchObject({
       reason: 'unavailable',
-      detail: 'no reply after 100s',
+      detail: 'no reply after 125s',
     });
-    await vi.advanceTimersByTimeAsync(100_000);
+    await vi.advanceTimersByTimeAsync(125_000);
     await check;
     expect(spy).toHaveBeenCalledTimes(1);
   });
@@ -312,5 +312,70 @@ describe('extractReceipt via the AI gateway', () => {
       reason: 'request',
     });
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("limits category to the user's lists and lets the model propose a new one separately", async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayReply(FULL));
+    await extractReceipt([photo], OPTS);
+    const schema = sentBody(spy).response_format.json_schema.schema;
+    expect(schema.properties.category.anyOf[0].enum).toEqual([
+      'Fuel',
+      'Equipment',
+      'Other',
+      'Sales',
+    ]);
+    expect(schema.properties.newCategory).toBeDefined();
+    expect(schema.required).toContain('newCategory');
+    expect(sentBody(spy).messages[0].content).toContain('- newCategory: null, unless nothing');
+  });
+
+  it('takes newCategory when the list has nothing fitting, and prefers a list hit', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(gatewayReply({ ...FULL, category: null, newCategory: 'Pet Supplies' }))
+      .mockResolvedValueOnce(gatewayReply({ ...FULL, category: null, newCategory: 'equipment' }));
+    const a = await extractReceipt([photo], OPTS);
+    expect(a).toMatchObject({ newCategory: 'Pet Supplies' });
+    expect(a.category).toBeUndefined();
+    const b = await extractReceipt([photo], OPTS);
+    expect(b).toMatchObject({ category: 'Equipment' });
+    expect(b.newCategory).toBeUndefined();
+  });
+
+  it('never returns a future date: a misprinted year falls back to the year before', async () => {
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(gatewayReply({ ...FULL, date: '2026-12-27', dateText: '27 Dec 2026' }))
+      .mockResolvedValueOnce(gatewayReply({ ...FULL, date: '2027-03-01', dateText: '01/03/2027' }));
+    const opts = { ...OPTS, today: '2026-12-05' };
+    expect((await extractReceipt([photo], opts)).date).toBe('2025-12-27');
+    // A year back is still after today: nothing trustworthy, leave the date for the user.
+    const far = await extractReceipt([photo], { ...opts, today: '2026-01-15' });
+    expect(far.date).toBeUndefined();
+  });
+
+  it("tells the model today's date, the user's own names, clients and merchant spellings", async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayReply(FULL));
+    await extractReceipt([photo], {
+      ...OPTS,
+      today: '2026-12-05',
+      hints: {
+        ownNames: ['Acme Holdings Ltd'],
+        clients: ['Harbour Build Limited'],
+        merchants: ['Z Energy', 'Bunnings'],
+      },
+    });
+    const system = sentBody(spy).messages[0].content as string;
+    expect(system).toContain('Today is 2026-12-05');
+    expect(system).toMatch(
+      /own business and personal names: Acme Holdings Ltd\. A document issued BY/,
+    );
+    expect(system).toContain('invoiced before: Harbour Build Limited');
+    expect(system).toContain('already uses: Z Energy; Bunnings');
+    expect(system).toContain('card slip');
+  });
+
+  it('leaves the hint section out when there is no history', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(gatewayReply(FULL));
+    await extractReceipt([photo], { ...OPTS, hints: { ownNames: [], clients: [], merchants: [] } });
+    expect(sentBody(spy).messages[0].content).not.toContain("user's own records");
   });
 });

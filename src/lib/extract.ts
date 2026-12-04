@@ -9,6 +9,8 @@ import type { Kind, PhotoKind } from '../data/types';
 import type { AiProvider } from './settings';
 import { gstFromTotalCents } from './money';
 import { isIncomeOnlyCategory, knownCategoryNames } from './categories';
+import { localToday } from './dates';
+import type { ExtractHints } from './aiHints';
 
 const GEMINI_MODEL = 'gemini-2.5-flash';
 const GEMINI_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
@@ -24,7 +26,9 @@ export const GATEWAY_BASE_URL = (
   'https://158-178-140-162.sslip.io/v1'
 ).replace(/\/+$/, '');
 // 钉死模型（同 Mistral 的理由：默认值漂移会悄悄改变识别质量）。选型依据见 CLAUDE.md「AI 提取」。
-export const GATEWAY_MODEL = 'gpt-6.1-terra';
+// 构建时可用 VITE_AI_GATEWAY_MODEL 换模型（网关上新模型时不用改代码）。
+export const GATEWAY_MODEL =
+  (import.meta.env.VITE_AI_GATEWAY_MODEL as string | undefined) || 'gpt-6.2-sol';
 export const GATEWAY_REASONING_EFFORT = 'low';
 // 网关的 app token 请求体上限约 10 MB；留余量给 JSON 外壳。
 const GATEWAY_MAX_BODY_CHARS = 9_500_000;
@@ -36,7 +40,8 @@ interface RequestPolicy {
   retryTimeouts: boolean;
 }
 const DIRECT_POLICY: RequestPolicy = { attempts: 3, timeoutMs: 45_000, retryTimeouts: true };
-const GATEWAY_POLICY: RequestPolicy = { attempts: 2, timeoutMs: 100_000, retryTimeouts: false };
+// 网关自己 120 秒后回 504；客户端多等 5 秒，让用户看到网关的原话而不是本地超时
+const GATEWAY_POLICY: RequestPolicy = { attempts: 2, timeoutMs: 125_000, retryTimeouts: false };
 const RETRY_DELAYS_MS = [0, 1_000, 2_500];
 // Retry-After 比这长（网关的日额度用完会给几小时）就不等了，直接报限流。
 const MAX_RETRY_WAIT_MS = 10_000;
@@ -96,6 +101,10 @@ interface ExtractOpts {
   provider: AiProvider;
   categories: Record<Kind, string[]>;
   locale: Locale;
+  /** The user's own names, past clients and merchant spellings (see aiHints.ts). */
+  hints?: ExtractHints;
+  /** YYYY-MM-DD; defaults to localToday(). Receipts are never dated in the future. */
+  today?: string;
   onMeta?: (meta: ExtractMeta) => void;
 }
 
@@ -103,6 +112,7 @@ interface RawExtraction {
   merchant?: unknown;
   date?: unknown;
   dateText?: unknown;
+  newCategory?: unknown;
   total?: unknown;
   gst?: unknown;
   billTo?: unknown;
@@ -177,10 +187,64 @@ const STRICT_RESPONSE_SCHEMA = {
   ],
 };
 
+/**
+ * The strict schema for one request: category is an enum of the user's own lists, so the model
+ * cannot invent "Dining" next to an existing "Meals & Entertainment" (seen in validation);
+ * a genuinely new category has to go into newCategory on purpose.
+ */
+function strictSchema(categories: Record<Kind, string[]>) {
+  const listed = [
+    ...new Set([
+      ...categories.expense.filter((c) => !isIncomeOnlyCategory(c)),
+      ...categories.income,
+    ]),
+  ];
+  return {
+    ...STRICT_RESPONSE_SCHEMA,
+    properties: {
+      ...STRICT_RESPONSE_SCHEMA.properties,
+      category: listed.length
+        ? { anyOf: [{ type: 'string', enum: listed }, { type: 'null' }] }
+        : { anyOf: [{ type: 'string' }, { type: 'null' }] },
+      newCategory: {
+        anyOf: [{ type: 'string' }, { type: 'null' }],
+        description: 'only when no listed category fits; otherwise null',
+      },
+    },
+    required: [...STRICT_RESPONSE_SCHEMA.required, 'newCategory'],
+  };
+}
+
+const CATEGORY_RULES =
+  'Never give an expense an income category such as Services or Sales: a service the user paid for (design, consulting, legal) is Professional Fees unless a closer one fits, and a repair or maintenance service is Repairs, not Equipment, and government levies, the company annual return and registration fees are Government Fees.';
+
+function hintLines(hints: ExtractHints | undefined): string[] {
+  if (!hints) return [];
+  const lines: string[] = [];
+  if (hints.ownNames.length) {
+    lines.push(
+      `- The user's own business and personal names: ${hints.ownNames.join('; ')}. A document issued BY one of them is income (an invoice the user sent to a client): kind 'income'. A document billed TO one of them is an expense.`,
+    );
+  }
+  if (hints.clients.length) {
+    lines.push(
+      `- Clients the user has invoiced before: ${hints.clients.join('; ')}. A document billed to one of them is an income invoice the user issued.`,
+    );
+  }
+  if (hints.merchants.length) {
+    lines.push(
+      `- Merchant names the user already uses: ${hints.merchants.join('; ')}. If the document shows one of these names (also in different case, punctuation or abbreviation, or as the full legal name behind a branch or brand name printed on the same document), copy that exact spelling as merchant. Never swap in a different business whose name only looks similar or that appears in the user's client list; otherwise use the issuer's name on the document.`,
+    );
+  }
+  return lines.length ? ["Context from the user's own records:", ...lines] : [];
+}
+
 function buildPrompt(
   categories: Record<Kind, string[]>,
   locale: Locale,
   provider: AiProvider,
+  hints?: ExtractHints,
+  today: string = localToday(),
 ): string {
   const noteLang = locale === 'zh' ? 'Chinese' : 'English';
   // 支出列表里混进的收入分类（以前同步收进来的 Services）不给 AI 看
@@ -191,18 +255,22 @@ function buildPrompt(
       .join(', ');
   return [
     'Extract structured data from this receipt or invoice (New Zealand context).',
+    `Today is ${today}. A receipt or invoice is never dated in the future: if the printed date is later than today, the year is a typo, so use the year that is not in the future (a due date or other dates on the page can confirm it).`,
     'Rules:',
     '- merchant: the name of the business that issued the document, cleaned up (no slogans/addresses).',
     '- billTo: the customer name printed under "Bill To", "Invoice To" or "Customer", if any.',
     '- date: the transaction/invoice date as YYYY-MM-DD. New Zealand writes numeric dates DAY first: DD/MM/YYYY, DD/MM/YY, DD.MM.YYYY or DD-MM-YYYY. So 05/10/2026 is 5 October 2026, never May 10. Never read a numeric date in US month-first order. Two-digit years are 20YY.',
     '- dateText: the transaction/invoice date copied exactly as printed (digits, separators and month words unchanged, without the time).',
-    '- total: the final total amount including GST, in dollars.',
+    '- total: the final total amount including GST, in dollars. If a card/EFTPOS slip is shown next to the itemised bill and its amount is a bit higher (a card surcharge or a tip), use the card slip amount. A purchase split across several payments (gift card, voucher or cash plus card) still has the full purchase total, not one payment.',
     '- gst: the total GST amount printed on the document. Use 0 when it explicitly says no GST is charged or the seller is not GST registered, and for government fines or infringement notices (they carry no GST). If GST is simply not shown, leave it unknown.',
     "- kind: 'expense' for receipts/bills the user paid; 'income' only if this is clearly an invoice the user issued to a client. Default 'expense'.",
-    `- category: use the best match from the existing list for the kind. For expense: ${expense.join(', ')}; if none is a good match, one of these standard names: ${standard('expense', expense)}. For income: ${categories.income.join(', ')}; if none is a good match, one of: ${standard('income', categories.income)}. Never give an expense an income category such as Services or Sales: a service the user paid for (design, consulting, legal) is Professional Fees unless a closer one fits, and a repair or maintenance service is Repairs, not Equipment, and government levies, the company annual return and registration fees are Government Fees. Only if nothing fits, output a NEW concise category name (1-3 English words, Title Case).`,
+    provider === 'gemini'
+      ? `- category: use the best match from the existing list for the kind. For expense: ${expense.join(', ')}; if none is a good match, one of these standard names: ${standard('expense', expense)}. For income: ${categories.income.join(', ')}; if none is a good match, one of: ${standard('income', categories.income)}. ${CATEGORY_RULES} Only if nothing fits, output a NEW concise category name (1-3 English words, Title Case).`
+      : `- category: the best match from the user's list for the kind (prefer a listed one whenever it reasonably fits, e.g. a restaurant is Meals & Entertainment if listed). For expense: ${expense.join(', ')}. For income: ${categories.income.join(', ')}. ${CATEGORY_RULES}\n- newCategory: null, unless nothing in the list fits; then category is null and newCategory is one of these standard names: expense: ${standard('expense', expense)}; income: ${standard('income', categories.income)}; or, if none fits either, a NEW concise name (1-3 English words, Title Case).`,
     '- items: the main line items/services as a list, each entry like "Name ×qty" (keep original product names in any language, e.g. Chinese dish names, max 10 entries; merge trivial ones). If the quantity column is hard to read, qty = line amount ÷ unit price. A receipt with a single line still has one item. An EFTPOS/card terminal slip that lists no products has no items: Purchase, Sale or EFTPOS is the transaction type, not an item, so return [].',
     `- note: other useful info in ${noteLang}: invoice number if present, payment method if visible (not the GST number). Max 80 characters. Separate parts with " · ". Do NOT repeat the items here.`,
     'If multiple attachments are provided, they are photos/pages of the SAME single receipt or invoice — combine them into one record.',
+    ...hintLines(hints),
     provider !== 'gemini'
       ? 'Return total as a decimal string. Use null for any other unknown field and [] for unknown items.'
       : 'Omit any field you cannot determine confidently.',
@@ -428,7 +496,18 @@ function joinItemLines(lines: string[]): string[] {
   return out;
 }
 
-function normalizeExtraction(raw: RawExtraction, categories: Record<Kind, string[]>): Extraction {
+/** A date after today is a misprinted or misread year: try the year before, else drop it. */
+function notInFuture(iso: string, today: string): string | undefined {
+  if (iso <= today) return iso;
+  const earlier = `${Number(iso.slice(0, 4)) - 1}${iso.slice(4)}`;
+  return isCalendarDate(earlier) && earlier <= today ? earlier : undefined;
+}
+
+function normalizeExtraction(
+  raw: RawExtraction,
+  categories: Record<Kind, string[]>,
+  today: string,
+): Extraction {
   const kind: Kind = raw.kind === 'income' ? 'income' : 'expense';
   const out: Extraction = {};
   if (typeof raw.merchant === 'string' && raw.merchant.trim()) {
@@ -442,8 +521,15 @@ function normalizeExtraction(raw: RawExtraction, categories: Record<Kind, string
   // 优先按 NZ 习惯（日在前）重新解析票面原文：模型偶尔会把 05/10 当成美式 5 月 10 日
   // 原文按日在前解析出不存在的日期（如海外单据 05/13/2026）时，退回模型给的 ISO 日期
   const printed = parsePrintedDate(raw.dateText);
-  if (printed && isCalendarDate(printed)) out.date = printed;
-  else if (typeof raw.date === 'string' && isCalendarDate(raw.date)) out.date = raw.date;
+  const read =
+    printed && isCalendarDate(printed)
+      ? printed
+      : typeof raw.date === 'string' && isCalendarDate(raw.date)
+        ? raw.date
+        : undefined;
+  // 票据不会是未来的日期：发票把年份印错（实测 27 Dec 2026 的发票，到期日是 2025）或读错了年份
+  const date = read && notInFuture(read, today);
+  if (date) out.date = date;
   const total = parseDollars(raw.total);
   if (total !== null && total > 0 && total < 1_000_000) {
     out.totalCents = Math.round(total * 100);
@@ -456,15 +542,19 @@ function normalizeExtraction(raw: RawExtraction, categories: Record<Kind, string
     if (gstCents >= 0 && gstCents < auto - 2) out.gstCents = gstCents;
   }
   if (raw.kind === 'income' || raw.kind === 'expense') out.kind = raw.kind;
-  if (
-    typeof raw.category === 'string' &&
-    raw.category.trim() &&
-    !(kind === 'expense' && isIncomeOnlyCategory(raw.category))
-  ) {
-    const name = raw.category.trim();
+  // category 来自用户自己的列表（strict schema 里是枚举），newCategory 是模型特意提名的新分类；
+  // Gemini 只有 category。两个都按同一套规则落到「命中现有分类」或「提名新分类」
+  for (const candidate of [raw.category, raw.newCategory]) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue;
+    if (kind === 'expense' && isIncomeOnlyCategory(candidate)) continue;
+    const name = candidate.trim();
     const hit = categories[kind].find((c) => c.toLowerCase() === name.toLowerCase());
-    if (hit) out.category = hit;
-    else if (name.length <= 30) out.newCategory = name;
+    if (hit) {
+      out.category = hit;
+      delete out.newCategory;
+      break;
+    }
+    if (!out.newCategory && name.length <= 30) out.newCategory = name;
   }
   if (Array.isArray(raw.items)) {
     const items = joinItemLines(
@@ -509,7 +599,10 @@ async function extractGemini(
   const body = JSON.stringify({
     contents: [
       {
-        parts: [...inlineParts, { text: buildPrompt(opts.categories, opts.locale, 'gemini') }],
+        parts: [
+          ...inlineParts,
+          { text: buildPrompt(opts.categories, opts.locale, 'gemini', opts.hints, opts.today) },
+        ],
       },
     ],
     generationConfig: {
@@ -547,7 +640,7 @@ async function extractGemini(
     .join('')
     .trim();
   if (!text) throw new ExtractError('empty');
-  const out = normalizeExtraction(parseJsonText(text), opts.categories);
+  const out = normalizeExtraction(parseJsonText(text), opts.categories, opts.today ?? localToday());
   if (!hasExtraction(out)) throw new ExtractError('empty');
   opts.onMeta?.({
     provider: 'gemini',
@@ -584,7 +677,10 @@ async function extractMistral(
       {
         role: 'user',
         content: [
-          { type: 'text', text: buildPrompt(opts.categories, opts.locale, 'mistral') },
+          {
+            type: 'text',
+            text: buildPrompt(opts.categories, opts.locale, 'mistral', opts.hints, opts.today),
+          },
           ...attachments,
         ],
       },
@@ -594,7 +690,7 @@ async function extractMistral(
       json_schema: {
         name: 'receipt_extraction',
         description: 'Structured fields from a New Zealand receipt or invoice',
-        schema: STRICT_RESPONSE_SCHEMA,
+        schema: strictSchema(opts.categories),
         strict: true,
       },
     },
@@ -642,7 +738,7 @@ async function readChatCompletion(
   if (!text) {
     throw new ExtractError('empty', undefined, message?.refusal?.slice(0, 200) || undefined);
   }
-  const out = normalizeExtraction(parseJsonText(text), opts.categories);
+  const out = normalizeExtraction(parseJsonText(text), opts.categories, opts.today ?? localToday());
   if (!hasExtraction(out)) throw new ExtractError('empty');
   opts.onMeta?.(
     meta({
@@ -702,7 +798,10 @@ async function extractGateway(
     reasoning_effort: GATEWAY_REASONING_EFFORT,
     stream: false,
     messages: [
-      { role: 'system', content: buildPrompt(opts.categories, opts.locale, 'gateway') },
+      {
+        role: 'system',
+        content: buildPrompt(opts.categories, opts.locale, 'gateway', opts.hints, opts.today),
+      },
       {
         role: 'user',
         content: [
@@ -715,7 +814,7 @@ async function extractGateway(
       type: 'json_schema',
       json_schema: {
         name: 'receipt_extraction',
-        schema: STRICT_RESPONSE_SCHEMA,
+        schema: strictSchema(opts.categories),
         strict: true,
       },
     },

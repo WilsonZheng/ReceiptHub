@@ -425,9 +425,12 @@ describe('extractReceipt', () => {
     expect(r.newCategory).toBeUndefined();
     const prompt = String(spy.mock.calls[0][1]?.body);
     expect(prompt).toContain('Professional Fees');
-    const expensePart = /For expense:(.*?)For income:/.exec(prompt)?.[1] ?? '';
-    expect(expensePart).toContain('Repairs');
-    expect(expensePart).not.toMatch(/\bServices\b|\bSales\b|\bSalary\b/);
+    const listed = /For expense:(.*?)For income:/.exec(prompt)?.[1] ?? '';
+    expect(listed).not.toMatch(/\bServices\b|\bSales\b|\bSalary\b/);
+    // 标准分类名在 newCategory 那一行提供，同样不能混进收入分类
+    const standard = /newCategory:.*?expense: (.*?); income:/.exec(prompt)?.[1] ?? '';
+    expect(standard).toContain('Repairs');
+    expect(standard).not.toMatch(/\bServices\b|\bSales\b|\bSalary\b/);
   });
 
   it('joins item lines the model split apart and drops bare product codes', async () => {

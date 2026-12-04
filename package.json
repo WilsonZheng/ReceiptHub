@@ -16,7 +16,8 @@
     "test": "vitest run",
     "format": "prettier --write src e2e",
     "format:check": "prettier --check src e2e",
-    "eval:ai": "playwright test -c scripts/gateway-eval.config.ts"
+    "eval:ai": "playwright test -c scripts/gateway-eval.config.ts gateway-eval",
+    "eval:ai:ui": "playwright test -c scripts/gateway-eval.config.ts gateway-ui"
   },
   "dependencies": {
     "dexie": "^4.4.3",

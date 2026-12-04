@@ -8,6 +8,7 @@ import { formatDate, localToday } from '../lib/dates';
 import { filedGstPeriodOf, nextOpenGstPeriod, useTaxStateVersion } from '../lib/taxState';
 import { formatNZD, gstFromTotalCents, parseNZD } from '../lib/money';
 import { extractReceipt, ExtractError } from '../lib/extract';
+import { buildHints, getOwnNames, learnOwnName } from '../lib/aiHints';
 import {
   addCategoryToConfig,
   canonicalCategory,
@@ -59,6 +60,15 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
   const [preview, setPreview] = useState<ProcessedFile | null>(null);
   const [cropIndex, setCropIndex] = useState<number | null>(null);
   const [extracting, setExtracting] = useState(false);
+  // 识别通常 5–10 秒，偶尔上游要等几十秒：过了 5 秒显示已等待的秒数，让人知道还在跑
+  const [waitedS, setWaitedS] = useState(0);
+  useEffect(() => {
+    if (!extracting) return;
+    const started = Date.now();
+    setWaitedS(0);
+    const timer = setInterval(() => setWaitedS(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [extracting]);
   const t = useT();
   const locale = useLocale();
   useTaxStateVersion(); // 税务页标了「已申报」后，下面的已报期提示要跟着变
@@ -104,6 +114,7 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
 
   function discard() {
     clearDraft();
+    parties.current = {};
     const e = emptyDraft();
     setFiles(e.files);
     setDate(e.date);
@@ -226,6 +237,9 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
           .filter(Boolean),
         files,
       });
+      // AI 读出的另一方就是你自己（支出的 Bill To、收入的开票方）：记下来，下次判断收支用
+      learnOwnName({ kind, merchant }, parties.current);
+      parties.current = {};
       // 只报金额：保存后马上跳到列表，商家名在那里看得到
       showToast(
         fill(t('savedToast'), { a: `${kind === 'income' ? '+' : '-'}${formatNZD(totalCents)}` }),
@@ -264,7 +278,14 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
       // 全部照片一起送（同一票据的多页/多张），extract 内部上限 4 张
       const r = await extractReceipt(
         files.map((f) => ({ blob: f.full, kind: f.kind })),
-        { apiKey: aiKey, provider: aiProvider, categories: getConfig().categories[space], locale },
+        {
+          apiKey: aiKey,
+          provider: aiProvider,
+          categories: getConfig().categories[space],
+          locale,
+          // 收入发票只有知道哪家是你自己的公司、哪些是你的客户才判断得出来
+          hints: buildHints(history, space, getOwnNames()),
+        },
       );
       const k = r.kind ?? kind;
       if (r.kind) setKind(r.kind);
@@ -303,7 +324,8 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
       else if (e instanceof ExtractError && e.reason === 'billing')
         setError(t('aiErrBilling') + detail);
       else if (e instanceof ExtractError && e.reason === 'rate_limit')
-        setError(t('aiErrRate') + detail);
+        // 网关背后是 ChatGPT 订阅，没有"控制台额度"可查：直接说稍后再试或换提供商
+        setError(t(aiProvider === 'gateway' ? 'aiErrRateGateway' : 'aiErrRate') + detail);
       else if (e instanceof ExtractError && e.reason === 'unavailable')
         setError(t('aiErrUnavailable') + detail);
       else if (e instanceof ExtractError && e.reason === 'network')
@@ -466,7 +488,9 @@ export function CaptureScreen({ space, onSaved }: { space: Space; onSaved: () =>
           >
             <Sparkles className="icon" aria-hidden="true" />
             {extracting
-              ? t('aiExtracting')
+              ? waitedS >= 5
+                ? fill(t('aiExtractingFor'), { s: String(waitedS) })
+                : t('aiExtracting')
               : `${t('aiExtract')} · ${AI_PROVIDER_LABEL[aiProvider] ?? t('aiGatewayName')}`}
           </button>
         )}

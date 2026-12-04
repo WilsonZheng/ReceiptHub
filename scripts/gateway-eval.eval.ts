@@ -6,7 +6,9 @@ import { test } from '@playwright/test';
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { DEFAULT_CONFIG } from '../src/data/types';
+import { DEFAULT_CONFIG, type Receipt } from '../src/data/types';
+import { buildHints } from '../src/lib/aiHints';
+import { knownMerchantSpelling, lastCategoryFor } from '../src/lib/merchants';
 
 type Kind = 'expense' | 'income';
 type Space = 'company' | 'personal';
@@ -20,6 +22,7 @@ interface Rec {
   gstCents: number;
   category?: string;
   deleted?: boolean;
+  updatedAt?: string;
   photos: { id: string; kind: 'jpeg' | 'webp' | 'pdf' }[];
 }
 interface Out {
@@ -47,6 +50,13 @@ const ROOT = resolve(import.meta.dirname, '..');
 const DATA = resolve(ROOT, process.env.RH_DATA_DIR ?? '../ReceiptHub-data');
 const PROVIDER = process.env.EVAL_PROVIDER ?? 'gateway';
 const CONCURRENCY = Number(process.env.EVAL_CONCURRENCY ?? 2);
+// The app token allows 20 requests a minute; stay under it so the run measures extraction.
+const MIN_GAP_MS = 60_000 / Number(process.env.EVAL_PER_MINUTE ?? 18);
+// Names the app would have learned from saved AI fills (aiHints.learnOwnName); empty = a new device.
+const OWN_NAMES = (process.env.EVAL_OWN_NAMES ?? '')
+  .split(';')
+  .map((x) => x.trim())
+  .filter(Boolean);
 const MIME = { jpeg: 'image/jpeg', webp: 'image/webp', pdf: 'application/pdf' } as const;
 
 function readToken(): string {
@@ -147,9 +157,19 @@ test('AI extraction against real receipts', async ({ page }) => {
 
   const results: { rec: Rec; res: Result }[] = [];
   let next = 0;
+  let lastStart = 0;
+  // History as the device would have it when this receipt is captured: everything else,
+  // newest first. Leaving the receipt itself out keeps its own answer out of the hints.
+  const historyWithout = (rec: Rec) =>
+    all
+      .filter((r) => r.id !== rec.id)
+      .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? '')) as unknown as Receipt[];
   async function worker() {
     while (next < recs.length) {
       const rec = recs[next++];
+      const wait = lastStart + MIN_GAP_MS - Date.now();
+      lastStart = Date.now() + Math.max(0, wait);
+      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
       const files = rec.photos.map((p) => ({
         b64: readFileSync(join(DATA, 'photos', rec.id, `${p.id}.${p.kind}`)).toString('base64'),
         kind: p.kind,
@@ -197,6 +217,7 @@ test('AI extraction against real receipts', async ({ page }) => {
             provider: PROVIDER,
             categories: cats[rec.space],
             locale: 'zh',
+            hints: buildHints(historyWithout(rec), rec.space, OWN_NAMES),
           },
         },
       );
@@ -211,6 +232,16 @@ test('AI extraction against real receipts', async ({ page }) => {
 
   // ---- scoring ----
   const ok = results.filter((x): x is { rec: Rec; res: Extract<Result, { ok: true }> } => x.res.ok);
+  // What the capture screen shows after its own history corrections (CaptureScreen.handleExtract).
+  const shown = (x: (typeof ok)[number]) => {
+    const history = historyWithout(x.rec);
+    const kind = x.res.out.kind ?? 'expense';
+    const merchant =
+      x.res.out.merchant &&
+      (knownMerchantSpelling(x.res.out.merchant, history) ?? x.res.out.merchant);
+    const past = merchant ? lastCategoryFor(merchant, x.rec.space, kind, history) : undefined;
+    return { merchant, category: past ?? x.res.out.category ?? x.res.out.newCategory ?? '' };
+  };
   const score = {
     total: ok.filter((x) => x.res.out.totalCents === x.rec.totalCents).length,
     date: ok.filter((x) => x.res.out.date === x.rec.date).length,
@@ -262,6 +293,17 @@ test('AI extraction against real receipts', async ({ page }) => {
       category: pct(score.category, ok.length),
       gstCompany: pct(gstOk, gstCases.length),
       totalDateMerchantKindAllRight: pct(allFour, ok.length),
+      merchantAsShown: pct(
+        ok.filter((x) => sameMerchant(shown(x).merchant, x.rec.merchant)).length,
+        ok.length,
+      ),
+      categoryAsShown: pct(
+        ok.filter(
+          (x) =>
+            !!x.rec.category && shown(x).category.toLowerCase() === x.rec.category.toLowerCase(),
+        ).length,
+        ok.length,
+      ),
       pdfTotal: pct(
         pdfs.filter((x) => x.res.ok && x.res.out.totalCents === x.rec.totalCents).length,
         pdfs.length,
