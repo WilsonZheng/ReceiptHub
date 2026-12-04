@@ -72,6 +72,16 @@ async function aiFill(page: Page, rec: Rec): Promise<number> {
       buffer: readFileSync(join(DATA, 'photos', rec.id, `${p.id}.${p.kind}`)),
     })),
   );
+  // Record only whether the AI found a Bill To (the own-name learning depends on it), not its value.
+  void page
+    .waitForResponse((r) => r.url().endsWith('/chat/completions'), { timeout: 130_000 })
+    .then(async (r) => {
+      const content = ((await r.json()) as { choices?: { message?: { content?: string } }[] })
+        .choices?.[0]?.message?.content;
+      const billTo = content ? (JSON.parse(content) as { billTo?: unknown }).billTo : undefined;
+      console.log(`billTo ${billTo ? 'present' : 'absent'}`);
+    })
+    .catch(() => {});
   const button = page.getByRole('button', { name: 'AI fill · Gateway' });
   const t0 = Date.now();
   await button.click();

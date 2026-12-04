@@ -209,6 +209,29 @@ describe('extractReceipt via the AI gateway', () => {
     expect(spy).toHaveBeenCalledTimes(1);
   });
 
+  it('treats the ChatGPT subscription limit like a daily cap: no retry, the gateway words shown', async () => {
+    const spy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          error: {
+            message:
+              'The ChatGPT subscription behind this gateway has reached its usage limit. It resets at 2026-12-05T06:04:00+13:00, in 9000 seconds (2h30m); retry after that.',
+            type: 'rate_limit_error',
+            code: 'subscription_limit_reached',
+          },
+        }),
+        { status: 429, headers: { 'Retry-After': '9000' } },
+      ),
+    );
+    await expect(extractReceipt([photo], OPTS)).rejects.toMatchObject({
+      reason: 'rate_limit',
+      status: 429,
+      detail:
+        'The ChatGPT subscription behind this gateway has reached its usage limit. It resets at 2026-12-05T06:04:00+13:00, in 9000 seconds (2h30m); retry after that.',
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
   it('retries a short rate limit once and then succeeds', async () => {
     vi.useFakeTimers();
     const spy = vi

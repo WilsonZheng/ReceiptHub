@@ -26,9 +26,10 @@ export const GATEWAY_BASE_URL = (
   'https://158-178-140-162.sslip.io/v1'
 ).replace(/\/+$/, '');
 // 钉死模型（同 Mistral 的理由：默认值漂移会悄悄改变识别质量）。选型依据见 CLAUDE.md「AI 提取」。
-// 构建时可用 VITE_AI_GATEWAY_MODEL 换模型（网关上新模型时不用改代码）。
+// gpt-6.1-terra：真实票据上和 gpt-6.2-sol 一样准（同 12 张金额/日期/收支全对），
+// 但 p50 4.5 秒对 7.4 秒、最慢 5.8 秒对 11.4 秒。构建时可用 VITE_AI_GATEWAY_MODEL 换模型。
 export const GATEWAY_MODEL =
-  (import.meta.env.VITE_AI_GATEWAY_MODEL as string | undefined) || 'gpt-6.2-sol';
+  (import.meta.env.VITE_AI_GATEWAY_MODEL as string | undefined) || 'gpt-6.1-terra';
 export const GATEWAY_REASONING_EFFORT = 'low';
 // 网关的 app token 请求体上限约 10 MB；留余量给 JSON 外壳。
 const GATEWAY_MAX_BODY_CHARS = 9_500_000;
@@ -258,7 +259,7 @@ function buildPrompt(
     `Today is ${today}. A receipt or invoice is never dated in the future: if the printed date is later than today, the year is a typo, so use the year that is not in the future (a due date or other dates on the page can confirm it).`,
     'Rules:',
     '- merchant: the name of the business that issued the document, cleaned up (no slogans/addresses).',
-    '- billTo: the customer name printed under "Bill To", "Invoice To" or "Customer", if any.',
+    '- billTo: the customer the document is addressed to: the name under "Bill To", "Invoice To", "Customer" or "Sold To", or the unlabelled addressee block of an invoice (often right under the TAX INVOICE title or on the left of the issuer details). null only if there is none.',
     '- date: the transaction/invoice date as YYYY-MM-DD. New Zealand writes numeric dates DAY first: DD/MM/YYYY, DD/MM/YY, DD.MM.YYYY or DD-MM-YYYY. So 05/10/2026 is 5 October 2026, never May 10. Never read a numeric date in US month-first order. Two-digit years are 20YY.',
     '- dateText: the transaction/invoice date copied exactly as printed (digits, separators and month words unchanged, without the time).',
     '- total: the final total amount including GST, in dollars. If a card/EFTPOS slip is shown next to the itemised bill and its amount is a bit higher (a card surcharge or a tip), use the card slip amount. A purchase split across several payments (gift card, voucher or cash plus card) still has the full purchase total, not one payment.',
@@ -401,11 +402,13 @@ async function throwForStatus(res: Response): Promise<void> {
   // 账号没有有效订阅/付费计划：Mistral 给 402 `You need a subscription to access this API. (2314)`，
   // 层级不含该模型时给 403 `...not available in your subscription tier`。key 本身没错、网络也没错，
   // 以前落进兜底被说成"网络仍然失败"，用户只会去查网络。
+  // 429 永远是「到上限了」，不是「没有付费计划」：网关的订阅限额原话里也有 subscription 一词
+  // （"The ChatGPT subscription behind this gateway has reached its usage limit…"），先归限流。
+  if (res.status === 429) throw new ExtractError('rate_limit', res.status, detail);
   if (res.status === 402 || /subscription|billing|payment required/i.test(raw)) {
     throw new ExtractError('billing', res.status, detail);
   }
   if (res.status === 401 || res.status === 403) throw new ExtractError('auth', res.status, detail);
-  if (res.status === 429) throw new ExtractError('rate_limit', res.status, detail);
   if (res.status === 400) {
     // Gemini 的无效 key 历史上会返回 400，而格式/模型错误也是 400；不能再一刀切。
     if (/API_KEY_INVALID|API key not valid|invalid[^\n]{0,30}api.?key/i.test(raw)) {
